@@ -570,6 +570,24 @@ namespace meteortrack
             }
         }
 
+        // Top-right live Doppler-Corrected RX & Active HW Tuner HUD
+        {
+            double dop_diff = tracked_rx_freq_hz_ - nominal_freq_hz_;
+            char line1[80];
+            char line2[80];
+            std::snprintf(line1, sizeof(line1), "RX: %.6f MHz (%+.0f Hz)", tracked_rx_freq_hz_ / 1e6, dop_diff);
+            std::snprintf(line2, sizeof(line2), "HW LO: %.6f MHz | TX: %.3f MHz", center_freq_hz_ / 1e6, nominal_freq_hz_ / 1e6);
+            float tw = std::max(ImGui::CalcTextSize(line1).x, ImGui::CalcTextSize(line2).x);
+            float bx0 = plot1.x - tw - 14.0f;
+            if (bx0 > plot0.x + 210.0f)
+            {
+                dl->AddRectFilled(ImVec2(bx0, plot0.y + 2), ImVec2(plot1.x - 4, plot0.y + 34), IM_COL32(8, 16, 26, 215), 3.0f);
+                dl->AddRect(ImVec2(bx0, plot0.y + 2), ImVec2(plot1.x - 4, plot0.y + 34), IM_COL32(50, 215, 150, 140), 3.0f);
+                dl->AddText(ImVec2(bx0 + 5, plot0.y + 3), IM_COL32(80, 255, 175, 255), line1);
+                dl->AddText(ImVec2(bx0 + 5, plot0.y + 18), IM_COL32(175, 215, 245, 230), line2);
+            }
+        }
+
         // Top-left span/zoom HUD badge (stays clear of centered RX/TX markers!)
         {
             char span_hud[64];

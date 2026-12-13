@@ -57,7 +57,7 @@ namespace meteortrack
 
         // Gpredict Doppler mitigation
         DopplerMode doppler_mode = DopplerMode::BasebandNCO;
-        double hw_retune_step_hz = 100.0;
+        double hw_retune_step_hz = 20.0;
         double min_pass_el_deg = 5.0;
         bool auto_record_on_aos = false;
         double aos_record_el_deg = 5.0;

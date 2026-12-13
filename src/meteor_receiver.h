@@ -52,6 +52,17 @@ namespace meteortrack
 
         uint64_t total_cadus = 0;
         std::string raw_stats_summary;
+
+        // Real-time Processing & Image Generation Progress (Offline Baseband & CADU -> PNG)
+        bool processing_active = false;
+        float processing_progress = 0.0f; // 0.0 .. 1.0
+        int processing_stage = 0;
+        int processing_total_stages = 2;
+        std::string processing_stage_label;
+        std::string processing_detail;
+        double processing_elapsed_sec = 0.0;
+        int generated_png_count = 0;
+        int expected_png_count = 19;
     };
 
     struct DecodedProduct
@@ -186,6 +197,8 @@ namespace meteortrack
         void applyDoppler(const SatState &sat_state, const AppConfig &cfg);
         double getAppliedNcoShiftHz() const { return applied_nco_shift_hz_.load(); }
         double getTargetRxFreqHz() const { return target_rx_freq_hz_.load(); }
+        double getEffectiveRxFreqHz() const { return effective_rx_freq_hz_.load(); }
+        uint64_t getHwRetuneCount() const { return hw_retune_count_.load(); }
 
         // Live SatDump Meteor pipeline
         bool startLivePipeline(const AppConfig &cfg, std::string &err_out);
@@ -234,6 +247,7 @@ namespace meteortrack
     private:
         void initVisualWidgets(const AppConfig &cfg);
         void parseModuleStatsLocked(const nlohmann::json &stats_json, PipelineTelemetry &tel);
+        void updateProcessingProgress();
         void appendLog(const std::string &msg);
         nlohmann::json buildPipelineParameters(const AppConfig &cfg, uint64_t samplerate) const;
         void runCaduToProductsAsync(satdump::Pipeline pipeline,
@@ -269,6 +283,18 @@ namespace meteortrack
         uint64_t current_hw_freq_hz_ = 137900000;
         std::atomic<double> applied_nco_shift_hz_{0.0};
         std::atomic<double> target_rx_freq_hz_{137900000.0};
+        std::atomic<double> effective_rx_freq_hz_{137900000.0};
+        std::atomic<uint64_t> hw_retune_count_{0};
+
+        // Processing progress tracker (for Offline Baseband & CADU -> PNG progress bars)
+        std::mutex prog_mtx_;
+        double processing_start_unix_ = 0.0;
+        double last_prog_scan_unix_ = 0.0;
+        std::string processing_out_dir_;
+        uint64_t processing_input_bytes_ = 0;
+        bool processing_is_offline_ = false;
+        int processing_expected_pngs_ = 19;
+        int processing_peak_stage_ = 0;
 
         // SatDump live & offline pipelines
         std::mutex pipeline_mtx_;

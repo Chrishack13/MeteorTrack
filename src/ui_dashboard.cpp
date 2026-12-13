@@ -680,41 +680,114 @@ namespace meteortrack
     void MissionDashboard::drawDopplerCard()
     {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.12f, 0.17f, 1.0f));
-        ImGui::BeginChild("DopplerCard", ImVec2(0, 192.0f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::BeginChild("DopplerCard", ImVec2(0, 252.0f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
         ImGui::TextColored(ImVec4(0.35f, 0.88f, 1.0f, 1.0f), "DOPPLER ENGINE");
         ImGui::SameLine();
         if (cfg_.doppler_mode == DopplerMode::BasebandNCO)
             drawBadge("LOCK-SAFE NCO", ImVec4(0.10f, 0.52f, 0.30f, 1.0f));
         else if (cfg_.doppler_mode == DopplerMode::HardwareRetune)
-            drawBadge("HW RETUNE", ImVec4(0.58f, 0.42f, 0.12f, 1.0f));
+            drawBadge("ACTIVE HW TUNER", ImVec4(0.68f, 0.45f, 0.10f, 1.0f));
         else
             drawBadge("OFF", ImVec4(0.35f, 0.35f, 0.38f, 1.0f));
 
         double dop = current_sat_.valid ? current_sat_.doppler_shift_hz : 0.0;
-        double rx_mhz = (cfg_.nominal_freq_hz + dop) / 1e6;
+        double eff_rx_hz = receiver_.getEffectiveRxFreqHz();
+        double hw_lo_hz = static_cast<double>(receiver_.getCurrentHwFrequency());
         double nco_hz = receiver_.getAppliedNcoShiftHz();
+        bool dop_active = (cfg_.doppler_mode != DopplerMode::Disabled);
 
-        ImVec4 dop_col = (std::abs(dop) > 10.0) ? ImVec4(0.35f, 1.0f, 0.65f, 1.0f) : ImVec4(0.8f, 0.85f, 0.9f, 1.0f);
-        ImGui::Text("Doppler Shift:");
-        ImGui::SameLine();
-        ImGui::TextColored(dop_col, "%+.1f Hz", dop);
-        ImGui::SameLine(0.0f, 14.0f);
-        ImGui::Text("Rate: %+.3f km/s", current_sat_.range_rate_kms);
+        // Prominent live Doppler-Corrected Frequency readout box
+        {
+            ImDrawList *dl = ImGui::GetWindowDrawList();
+            ImVec2 box_pos = ImGui::GetCursorScreenPos();
+            float box_w = ImGui::GetContentRegionAvail().x;
+            float box_h = 62.0f;
+            ImU32 bg_col = dop_active ? IM_COL32(10, 32, 42, 235) : IM_COL32(22, 26, 34, 220);
+            ImU32 bd_col = dop_active ? IM_COL32(55, 225, 165, 210) : IM_COL32(85, 95, 110, 160);
+            dl->AddRectFilled(box_pos, ImVec2(box_pos.x + box_w, box_pos.y + box_h), bg_col, 4.0f);
+            dl->AddRect(box_pos, ImVec2(box_pos.x + box_w, box_pos.y + box_h), bd_col, 4.0f, 0, 1.4f);
 
-        ImGui::Text("Tracked RX: %.6f MHz  |  NCO: %+.1f Hz", rx_mhz, nco_hz);
+            // Line 1: Big corrected RX frequency
+            char rx_line[64];
+            std::snprintf(rx_line, sizeof(rx_line), "%s: %.6f MHz",
+                          dop_active ? "CORRECTED RX" : "FIXED RX", eff_rx_hz / 1e6);
+            ImU32 rx_col = dop_active ? IM_COL32(85, 255, 175, 255) : IM_COL32(190, 200, 215, 255);
+            dl->AddText(ImVec2(box_pos.x + 8.0f, box_pos.y + 5.0f), rx_col, rx_line);
+
+            // Live tracking status tag on top-right
+            const char *dir_tag = (dop > 15.0) ? "APPROACHING (+)" : (dop < -15.0 ? "RECEDING (-)" : "TCA (~0 Hz)");
+            float tag_w = ImGui::CalcTextSize(dir_tag).x;
+            if (box_w > 290.0f)
+                dl->AddText(ImVec2(box_pos.x + box_w - tag_w - 8.0f, box_pos.y + 5.0f),
+                            (dop > 15.0) ? IM_COL32(95, 235, 255, 230) : IM_COL32(255, 195, 95, 230), dir_tag);
+
+            // Line 2: Nominal TX vs Doppler shift
+            char line2[96];
+            std::snprintf(line2, sizeof(line2), "Nominal: %.6f MHz  |  Doppler: %+.1f Hz (%+.2f km/s)",
+                          cfg_.nominal_freq_hz / 1e6, dop, current_sat_.range_rate_kms);
+            dl->AddText(ImVec2(box_pos.x + 8.0f, box_pos.y + 23.0f), IM_COL32(205, 225, 245, 235), line2);
+
+            // Line 3: Active HW Tuner LO & NCO shift
+            char line3[96];
+            if (cfg_.doppler_mode == DopplerMode::HardwareRetune)
+            {
+                std::snprintf(line3, sizeof(line3), "HW Tuner: %.6f MHz [LIVE TRACKING | #%llu]",
+                              hw_lo_hz / 1e6, static_cast<unsigned long long>(receiver_.getHwRetuneCount()));
+            }
+            else if (cfg_.doppler_mode == DopplerMode::BasebandNCO)
+            {
+                std::snprintf(line3, sizeof(line3), "HW LO: %.6f MHz  |  Active NCO: %+.1f Hz",
+                              hw_lo_hz / 1e6, nco_hz);
+            }
+            else
+            {
+                std::snprintf(line3, sizeof(line3), "HW LO: %.6f MHz  |  Doppler Compensation: OFF", hw_lo_hz / 1e6);
+            }
+            dl->AddText(ImVec2(box_pos.x + 8.0f, box_pos.y + 41.0f), IM_COL32(150, 205, 245, 235), line3);
+
+            ImGui::Dummy(ImVec2(box_w, box_h + 2.0f));
+        }
+
+        // Visual Doppler shift gauge (-4 kHz .. 0 .. +4 kHz)
+        {
+            ImDrawList *dl = ImGui::GetWindowDrawList();
+            ImVec2 g0 = ImGui::GetCursorScreenPos();
+            float gw = ImGui::GetContentRegionAvail().x;
+            float gh = 14.0f;
+            ImVec2 g1(g0.x + gw, g0.y + gh);
+            dl->AddRectFilled(g0, g1, IM_COL32(14, 20, 30, 230), 3.0f);
+            float mid_x = g0.x + gw * 0.5f;
+            dl->AddLine(ImVec2(mid_x, g0.y + 1), ImVec2(mid_x, g1.y - 1), IM_COL32(140, 165, 195, 140), 1.0f);
+
+            float norm = std::clamp(static_cast<float>(dop / 4000.0), -1.0f, 1.0f);
+            float px = mid_x + norm * (gw * 0.46f);
+            ImU32 bar_col = dop_active ? ((dop >= 0.0) ? IM_COL32(55, 230, 160, 220) : IM_COL32(255, 170, 65, 220))
+                                       : IM_COL32(110, 120, 135, 140);
+            dl->AddRectFilled(ImVec2(std::min(mid_x, px), g0.y + 3), ImVec2(std::max(mid_x, px), g1.y - 3), bar_col, 2.0f);
+            dl->AddCircleFilled(ImVec2(px, g0.y + gh * 0.5f), 4.2f, IM_COL32(235, 250, 255, 255));
+            dl->AddText(ImVec2(g0.x + 4, g0.y), IM_COL32(130, 150, 175, 190), "-4k");
+            dl->AddText(ImVec2(g1.x - 24, g0.y), IM_COL32(130, 150, 175, 190), "+4k");
+            dl->AddRect(g0, g1, IM_COL32(50, 75, 105, 160), 3.0f);
+            ImGui::Dummy(ImVec2(gw, gh + 3.0f));
+        }
 
         // Mode radio buttons
         int mode = static_cast<int>(cfg_.doppler_mode);
         bool changed = false;
         changed |= ImGui::RadioButton("Baseband NCO", &mode, 0);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Phase-coherent digital NCO tracks Doppler continuously with zero PLL lock-loss (Recommended).");
         ImGui::SameLine();
         changed |= ImGui::RadioButton("HW Retune", &mode, 1);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Actively retunes the RTL-SDR hardware tuner frequency in real time from Gpredict Doppler.");
         ImGui::SameLine();
         changed |= ImGui::RadioButton("Off", &mode, 2);
         if (changed)
         {
             cfg_.doppler_mode = static_cast<DopplerMode>(mode);
+            receiver_.applyDoppler(current_sat_, cfg_);
             cfg_.save();
         }
 
@@ -835,6 +908,19 @@ namespace meteortrack
             cfg_.nominal_freq_hz = std::clamp(freq_mhz * 1e6, 24e6, 1800e6);
             receiver_.retuneNominalFrequency(cfg_);
             cfg_.save();
+        }
+        if (cfg_.doppler_mode == DopplerMode::HardwareRetune)
+        {
+            ImGui::TextColored(ImVec4(1.0f, 0.80f, 0.35f, 1.0f),
+                               "  Active HW Tuner: %.6f MHz (Gpredict Live)",
+                               static_cast<double>(receiver_.getCurrentHwFrequency()) / 1e6);
+        }
+        else if (cfg_.doppler_mode == DopplerMode::BasebandNCO)
+        {
+            ImGui::TextColored(ImVec4(0.38f, 0.95f, 0.65f, 1.0f),
+                               "  Active RX: %.6f MHz (LO %.3fM + NCO)",
+                               receiver_.getEffectiveRxFreqHz() / 1e6,
+                               static_cast<double>(receiver_.getCurrentHwFrequency()) / 1e6);
         }
 
         // Native SatDump RTL-SDR / SafeFileSource controls with comfortable height so nothing clips
@@ -974,13 +1060,16 @@ namespace meteortrack
         // Stage 5: Deframer / MSU-MR
         bool def_sync = (tel.deframer_state == "SYNCED");
         char out_buf[64];
-        if (tel.finalizing)
+        if (tel.processing_active)
+            std::snprintf(out_buf, sizeof(out_buf), "5. BUILD %.0f%% (%d PNG)",
+                          tel.processing_progress * 100.0f, tel.generated_png_count);
+        else if (tel.finalizing)
             std::snprintf(out_buf, sizeof(out_buf), "5. MSU-MR BUILDING...");
         else if (tel.total_cadus > 0)
             std::snprintf(out_buf, sizeof(out_buf), "5. CADU %llu", static_cast<unsigned long long>(tel.total_cadus));
         else
             std::snprintf(out_buf, sizeof(out_buf), "5. MSU-MR");
-        drawBadge(out_buf, (def_sync || tel.finalizing) ? ImVec4(0.16f, 0.52f, 0.68f, 1.0f) : ImVec4(0.25f, 0.28f, 0.34f, 1.0f));
+        drawBadge(out_buf, (def_sync || tel.finalizing || tel.processing_active) ? ImVec4(0.16f, 0.52f, 0.68f, 1.0f) : ImVec4(0.25f, 0.28f, 0.34f, 1.0f));
 
         ImGui::EndChild();
         ImGui::PopStyleColor();
@@ -1112,9 +1201,66 @@ namespace meteortrack
         float avail_w = ImGui::GetContentRegionAvail().x;
         float avail_h = ImGui::GetContentRegionAvail().y;
 
-        float viewer_h = std::max(180.0f, avail_h * 0.52f);
-        float list_h = std::max(90.0f, avail_h * 0.24f);
-        float log_h = std::max(70.0f, avail_h - viewer_h - list_h - 36.0f);
+        // Live animated Processing / Image Generation Progress Banner
+        PipelineTelemetry tel = receiver_.getTelemetry();
+        bool busy_building = tel.processing_active || receiver_.isOfflineRunning() || receiver_.isFinalizingProducts();
+        float prog_banner_h = 0.0f;
+        if (busy_building)
+        {
+            prog_banner_h = 84.0f;
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.14f, 0.21f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.22f, 0.72f, 0.92f, 0.85f));
+            ImGui::BeginChild("ProcessingProgressCard", ImVec2(avail_w, prog_banner_h), true, ImGuiWindowFlags_NoScrollbar);
+
+            // Header + Elapsed time
+            char hdr_buf[96];
+            std::snprintf(hdr_buf, sizeof(hdr_buf), "%s  (%.1fs)",
+                          tel.processing_stage_label.empty() ? "Building Meteor PNG Imagery..." : tel.processing_stage_label.c_str(),
+                          tel.processing_elapsed_sec);
+            ImGui::TextColored(ImVec4(0.45f, 0.92f, 1.0f, 1.0f), "%s", hdr_buf);
+
+            // Progress bar with smooth animated pulse shimmer so user always knows it's actively working
+            float frac = std::clamp(tel.processing_progress, 0.02f, 0.99f);
+            char pct_buf[48];
+            std::snprintf(pct_buf, sizeof(pct_buf), "%.0f%%  (%d / ~%d PNGs)",
+                          frac * 100.0f, tel.generated_png_count, std::max(1, tel.expected_png_count));
+            ImVec2 bar_pos = ImGui::GetCursorScreenPos();
+            float bar_w = ImGui::GetContentRegionAvail().x;
+            float bar_h = 20.0f;
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.16f, 0.68f, 0.82f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.05f, 0.08f, 0.13f, 1.0f));
+            ImGui::ProgressBar(frac, ImVec2(bar_w, bar_h), pct_buf);
+            ImGui::PopStyleColor(2);
+
+            // Animated moving highlight sweep across filled part
+            float phase = static_cast<float>(std::fmod(ImGui::GetTime() * 0.9, 1.3)) - 0.15f;
+            float fill_w = bar_w * frac;
+            if (fill_w > 10.0f)
+            {
+                float sx0 = bar_pos.x + std::clamp(phase * fill_w, 0.0f, fill_w);
+                float sx1 = bar_pos.x + std::clamp((phase + 0.22f) * fill_w, 0.0f, fill_w);
+                if (sx1 > sx0 + 1.0f)
+                {
+                    ImGui::GetWindowDrawList()->AddRectFilled(
+                        ImVec2(sx0, bar_pos.y + 1.0f), ImVec2(sx1, bar_pos.y + bar_h - 1.0f),
+                        IM_COL32(255, 255, 255, 55), 2.0f);
+                }
+            }
+
+            if (!tel.processing_detail.empty())
+                ImGui::TextColored(ImVec4(0.75f, 0.88f, 0.95f, 1.0f), "%s", tel.processing_detail.c_str());
+            else
+                ImGui::TextDisabled("SatDump is decoding MSU-MR scanlines & rendering RGB composites...");
+
+            ImGui::EndChild();
+            ImGui::PopStyleColor(2);
+            ImGui::Spacing();
+            avail_h = std::max(160.0f, ImGui::GetContentRegionAvail().y);
+        }
+
+        float viewer_h = std::max(150.0f, avail_h * (busy_building ? 0.48f : 0.52f));
+        float list_h = std::max(85.0f, avail_h * 0.24f);
+        float log_h = std::max(65.0f, avail_h - viewer_h - list_h - 36.0f);
 
         // Decoded Meteor image viewer (pan/zoom via SatDump ImageViewWidget)
         receiver_.drawSelectedProduct(ImVec2(avail_w, viewer_h));

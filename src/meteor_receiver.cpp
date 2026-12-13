@@ -519,21 +519,39 @@ namespace meteortrack
         double target_rx = cfg.nominal_freq_hz + doppler_hz;
         target_rx_freq_hz_.store(target_rx);
 
+        // Effective RX frequency actually being received right now
+        double effective_rx = (cfg.doppler_mode == DopplerMode::Disabled) ? cfg.nominal_freq_hz : target_rx;
+        effective_rx_freq_hz_.store(effective_rx);
+
         const auto *preset = findMeteorPipelinePreset(cfg.selected_pipeline);
         double passband_bw = preset ? (static_cast<double>(preset->symbolrate) * 1.5) : 108000.0;
 
         if (!source_running_)
         {
-            // Keep spectrum center synced with selected nominal frequency even while SDR is stopped!
-            double dc_off = (cfg.use_dc_offset && cfg.doppler_mode == DopplerMode::BasebandNCO) ? cfg.dc_offset_hz : 0.0;
-            current_hw_freq_hz_ = static_cast<uint64_t>(std::max(100000.0, cfg.nominal_freq_hz - dc_off));
+            // Keep spectrum center & active tuner display synced with Doppler mode even before Start SDR
+            if (cfg.doppler_mode == DopplerMode::HardwareRetune)
+            {
+                current_hw_freq_hz_ = static_cast<uint64_t>(std::max(100000.0, std::round(target_rx)));
+                applied_nco_shift_hz_.store(0.0);
+            }
+            else if (cfg.doppler_mode == DopplerMode::BasebandNCO)
+            {
+                double dc_off = cfg.use_dc_offset ? cfg.dc_offset_hz : 0.0;
+                current_hw_freq_hz_ = static_cast<uint64_t>(std::max(100000.0, cfg.nominal_freq_hz - dc_off));
+                applied_nco_shift_hz_.store(-(target_rx - static_cast<double>(current_hw_freq_hz_)));
+            }
+            else
+            {
+                current_hw_freq_hz_ = static_cast<uint64_t>(std::max(100000.0, cfg.nominal_freq_hz));
+                applied_nco_shift_hz_.store(0.0);
+            }
         }
 
         if (spec_wf_)
         {
             uint64_t sr = source_running_ ? getCurrentSamplerate() : cfg.samplerate;
             spec_wf_->setCenterFrequency(static_cast<double>(current_hw_freq_hz_), static_cast<double>(sr));
-            spec_wf_->setMeteorMarkers(cfg.nominal_freq_hz, target_rx, passband_bw);
+            spec_wf_->setMeteorMarkers(cfg.nominal_freq_hz, effective_rx, passband_bw);
         }
 
         if (!source_running_ || !source_)
@@ -554,6 +572,7 @@ namespace meteortrack
                 uint64_t new_hw = static_cast<uint64_t>(std::max(100000.0, cfg.nominal_freq_hz - dc_off));
                 source_->set_frequency(new_hw);
                 current_hw_freq_hz_ = new_hw;
+                hw_retune_count_.fetch_add(1);
                 if (spec_wf_)
                     spec_wf_->setCenterFrequency(static_cast<double>(new_hw), static_cast<double>(sr));
                 f_bb = target_rx - static_cast<double>(current_hw_freq_hz_);
@@ -576,14 +595,16 @@ namespace meteortrack
             }
             applied_nco_shift_hz_.store(0.0);
 
-            if (std::abs(target_rx - static_cast<double>(current_hw_freq_hz_)) >= std::max(10.0, cfg.hw_retune_step_hz))
+            if (std::abs(target_rx - static_cast<double>(current_hw_freq_hz_)) >= std::max(5.0, cfg.hw_retune_step_hz))
             {
                 uint64_t new_hw = static_cast<uint64_t>(std::max(100000.0, std::round(target_rx)));
                 source_->set_frequency(new_hw);
                 current_hw_freq_hz_ = new_hw;
+                hw_retune_count_.fetch_add(1);
                 if (spec_wf_)
                     spec_wf_->setCenterFrequency(static_cast<double>(new_hw), static_cast<double>(sr));
             }
+            effective_rx_freq_hz_.store(static_cast<double>(current_hw_freq_hz_));
         }
         else
         {
@@ -783,9 +804,30 @@ namespace meteortrack
 
         finalizing_products_.store(true);
         {
+            std::lock_guard<std::mutex> plk(prog_mtx_);
+            processing_start_unix_ = GpredictTracker::nowUnixSeconds();
+            last_prog_scan_unix_ = 0.0;
+            processing_out_dir_ = out_dir;
+            std::error_code ec;
+            processing_input_bytes_ = fs::file_size(cadu_file, ec);
+            if (ec) processing_input_bytes_ = 0;
+            processing_is_offline_ = false;
+            processing_expected_pngs_ = (params.contains("fill_missing") && params["fill_missing"].is_boolean() && params["fill_missing"].get<bool>()) ? 38 : 19;
+            processing_peak_stage_ = 1;
+        }
+        {
             std::lock_guard<std::mutex> tl(tel_mtx_);
             telemetry_.running = false;
             telemetry_.finalizing = true;
+            telemetry_.processing_active = true;
+            telemetry_.processing_progress = 0.05f;
+            telemetry_.processing_stage = 1;
+            telemetry_.processing_total_stages = 2;
+            telemetry_.processing_stage_label = "Stage 1/2: Decoding MSU-MR Channels from CADU...";
+            telemetry_.processing_detail = fs::path(cadu_file).filename().string();
+            telemetry_.processing_elapsed_sec = 0.0;
+            telemetry_.generated_png_count = 0;
+            telemetry_.expected_png_count = processing_expected_pngs_;
             telemetry_.status_text = "Decoding MSU-MR imagery & generating RGB composites...";
         }
 
@@ -804,6 +846,9 @@ namespace meteortrack
             {
                 std::lock_guard<std::mutex> tl(tel_mtx_);
                 telemetry_.finalizing = false;
+                telemetry_.processing_active = false;
+                telemetry_.processing_progress = 1.0f;
+                telemetry_.processing_stage_label = "Complete";
                 telemetry_.status_text = "Products Ready";
             }
             {
@@ -851,9 +896,30 @@ namespace meteortrack
         satdump::Pipeline pipe = pipe_opt.value();
         offline_running_.store(true);
         {
+            std::lock_guard<std::mutex> plk(prog_mtx_);
+            processing_start_unix_ = GpredictTracker::nowUnixSeconds();
+            last_prog_scan_unix_ = 0.0;
+            processing_out_dir_ = out_dir;
+            std::error_code ec;
+            processing_input_bytes_ = fs::file_size(baseband_path, ec);
+            if (ec) processing_input_bytes_ = 0;
+            processing_is_offline_ = true;
+            processing_expected_pngs_ = cfg.fill_missing ? 38 : 19;
+            processing_peak_stage_ = 1;
+        }
+        {
             std::lock_guard<std::mutex> tl(tel_mtx_);
             telemetry_ = PipelineTelemetry{};
             telemetry_.offline_running = true;
+            telemetry_.processing_active = true;
+            telemetry_.processing_progress = 0.02f;
+            telemetry_.processing_stage = 1;
+            telemetry_.processing_total_stages = 4;
+            telemetry_.processing_stage_label = "Stage 1/4: Demodulating Baseband IQ...";
+            telemetry_.processing_detail = fs::path(baseband_path).filename().string();
+            telemetry_.processing_elapsed_sec = 0.0;
+            telemetry_.generated_png_count = 0;
+            telemetry_.expected_png_count = processing_expected_pngs_;
             telemetry_.active_pipeline_name = pipe.readable_name;
             telemetry_.status_text = "Processing Offline Baseband: " + fs::path(baseband_path).filename().string();
         }
@@ -874,6 +940,9 @@ namespace meteortrack
             {
                 std::lock_guard<std::mutex> tl(tel_mtx_);
                 telemetry_.offline_running = false;
+                telemetry_.processing_active = false;
+                telemetry_.processing_progress = 1.0f;
+                telemetry_.processing_stage_label = "Complete";
                 telemetry_.status_text = "Offline Decoding Complete";
             }
             {
@@ -884,6 +953,215 @@ namespace meteortrack
         });
 
         return true;
+    }
+
+    void MeteorReceiver::updateProcessingProgress()
+    {
+        double now = GpredictTracker::nowUnixSeconds();
+        std::string out_dir;
+        double start_t = 0.0;
+        bool is_offline = false;
+        int expected_pngs = 19;
+        uint64_t in_bytes = 0;
+
+        {
+            std::lock_guard<std::mutex> plk(prog_mtx_);
+            if ((now - last_prog_scan_unix_) < 0.20)
+                return;
+            last_prog_scan_unix_ = now;
+            out_dir = processing_out_dir_;
+            start_t = processing_start_unix_;
+            is_offline = processing_is_offline_;
+            expected_pngs = std::max(1, processing_expected_pngs_);
+            in_bytes = processing_input_bytes_;
+        }
+
+        double elapsed = std::max(0.0, now - start_t);
+
+        // Inspect active SatDump ProcessingModule(s)
+        std::string active_mod_id;
+        float mod_reported_prog = -1.0f;
+        uint64_t mod_cadus = 0;
+        {
+            std::lock_guard<std::mutex> ol(*offline_modules_mtx_);
+            for (const auto &m : *offline_modules_)
+            {
+                if (!m) continue;
+                active_mod_id = m->getIDM();
+                if (m->module_stats.is_object())
+                {
+                    if (m->module_stats.contains("progress") && m->module_stats["progress"].is_number())
+                        mod_reported_prog = m->module_stats["progress"].get<float>();
+                    if (m->module_stats.contains("total_cadus") && m->module_stats["total_cadus"].is_number_unsigned())
+                        mod_cadus = m->module_stats["total_cadus"].get<uint64_t>();
+                }
+            }
+        }
+
+        // Count generated PNGs and inspect intermediate .soft / .cadu files in out_dir
+        int png_count = 0;
+        uint64_t soft_bytes = 0;
+        uint64_t cadu_bytes = 0;
+        std::string newest_png;
+        fs::file_time_type newest_time{};
+        bool has_newest = false;
+
+        if (!out_dir.empty() && fs::exists(out_dir))
+        {
+            try
+            {
+                for (const auto &entry : fs::recursive_directory_iterator(out_dir))
+                {
+                    if (!entry.is_regular_file())
+                        continue;
+                    std::string ext = toLowerCopy(entry.path().extension().string());
+                    if (ext == ".png")
+                    {
+                        png_count++;
+                        std::error_code ec;
+                        auto ft = entry.last_write_time(ec);
+                        if (!ec && (!has_newest || ft > newest_time))
+                        {
+                            newest_time = ft;
+                            newest_png = entry.path().filename().string();
+                            has_newest = true;
+                        }
+                    }
+                    else if (ext == ".soft")
+                    {
+                        std::error_code ec;
+                        soft_bytes += entry.file_size(ec);
+                    }
+                    else if (ext == ".cadu")
+                    {
+                        std::error_code ec;
+                        cadu_bytes += entry.file_size(ec);
+                    }
+                }
+            }
+            catch (...)
+            {
+            }
+        }
+
+        std::string mod_lo = toLowerCopy(active_mod_id);
+        int stage = 1;
+        int total_stages = is_offline ? 4 : 2;
+        float progress = 0.05f;
+        std::string stage_label;
+        std::string detail;
+
+        if (is_offline)
+        {
+            if (mod_lo.find("demod") != std::string::npos)
+            {
+                stage = 1;
+                stage_label = "Stage 1/4: Demodulating Baseband IQ (QPSK/OQPSK)...";
+                float sub = (mod_reported_prog >= 0.0f && mod_reported_prog <= 1.0f)
+                            ? mod_reported_prog
+                            : static_cast<float>(std::min(0.95, 1.0 - std::exp(-elapsed / 12.0)));
+                progress = 0.02f + 0.30f * sub;
+                detail = (soft_bytes > 0)
+                         ? ("Writing symbols (" + std::to_string(soft_bytes / (1024 * 1024)) + " MB)")
+                         : "Running SatDump psk_demod...";
+            }
+            else if (mod_lo.find("ccsds") != std::string::npos || mod_lo.find("decoder") != std::string::npos)
+            {
+                stage = 2;
+                stage_label = "Stage 2/4: Viterbi + NRZ-M + Reed-Solomon FEC...";
+                float sub = (mod_reported_prog >= 0.0f && mod_reported_prog <= 1.0f)
+                            ? mod_reported_prog
+                            : static_cast<float>(std::min(0.95, 1.0 - std::exp(-elapsed / 10.0)));
+                progress = 0.34f + 0.22f * sub;
+                if (mod_cadus > 0)
+                    detail = "Decoded " + std::to_string(mod_cadus) + " CADU frames";
+                else if (cadu_bytes > 0)
+                    detail = "CADU stream: " + std::to_string(cadu_bytes / 1024) + " KB";
+                else
+                    detail = "Correcting errors & deframing CADUs...";
+            }
+            else if (mod_lo.find("msumr") != std::string::npos || mod_lo.find("meteor") != std::string::npos)
+            {
+                stage = 3;
+                stage_label = "Stage 3/4: Decoding MSU-MR Image Channels...";
+                float sub = std::min(1.0f, static_cast<float>(png_count) / 4.0f);
+                progress = 0.56f + 0.14f * std::max(sub, static_cast<float>(std::min(0.85, elapsed / 15.0)));
+                detail = (png_count > 0)
+                         ? ("Decoded " + std::to_string(png_count) + " channel image(s)...")
+                         : "Decompressing MSU-MR JPEG/MCU scanlines...";
+            }
+            else
+            {
+                // Stage 4: process_products (RGB 221, 124, MCIR, MSA, Map Overlays)
+                int peak = 1;
+                {
+                    std::lock_guard<std::mutex> plk(prog_mtx_);
+                    peak = processing_peak_stage_;
+                }
+                if (png_count > 0 || peak >= 3 || cadu_bytes > 0)
+                {
+                    stage = 4;
+                    stage_label = "Stage 4/4: Building RGB Composites & Map Overlays...";
+                    float frac = std::clamp(static_cast<float>(png_count) / static_cast<float>(expected_pngs), 0.0f, 0.98f);
+                    progress = 0.70f + 0.28f * frac;
+                    detail = std::to_string(png_count) + " / ~" + std::to_string(expected_pngs) + " PNGs";
+                    if (!newest_png.empty())
+                        detail += "  (" + newest_png + ")";
+                }
+                else
+                {
+                    stage = std::max(1, peak);
+                    stage_label = "Stage " + std::to_string(stage) + "/4: Running SatDump Meteor Pipeline...";
+                    progress = std::min(0.65f, 0.05f + static_cast<float>(elapsed * 0.02));
+                    detail = in_bytes > 0 ? ("Input: " + std::to_string(in_bytes / (1024 * 1024)) + " MB") : "Processing...";
+                }
+            }
+        }
+        else
+        {
+            // Post-pass / WAV-EOF CADU -> MSU-MR PNG generation (2 stages)
+            if (mod_lo.find("msumr") != std::string::npos || mod_lo.find("meteor") != std::string::npos || (png_count < 3 && elapsed < 4.0))
+            {
+                stage = 1;
+                stage_label = "Stage 1/2: Decoding MSU-MR Channels from CADU...";
+                float sub = std::min(0.95f, static_cast<float>(png_count) / 3.0f);
+                progress = 0.06f + 0.28f * std::max(sub, static_cast<float>(std::min(0.85, elapsed / 6.0)));
+                detail = (png_count > 0)
+                         ? ("Saved " + std::to_string(png_count) + " raw channel(s)...")
+                         : ("Reading CADU (" + std::to_string(in_bytes / 1024) + " KB)...");
+            }
+            else
+            {
+                stage = 2;
+                stage_label = "Stage 2/2: Generating RGB Composites & Map Overlays...";
+                float frac = std::clamp(static_cast<float>(png_count) / static_cast<float>(expected_pngs), 0.0f, 0.98f);
+                progress = 0.34f + 0.64f * frac;
+                detail = std::to_string(png_count) + " / ~" + std::to_string(expected_pngs) + " PNGs";
+                if (!newest_png.empty())
+                    detail += "  (" + newest_png + ")";
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> plk(prog_mtx_);
+            if (stage > processing_peak_stage_)
+                processing_peak_stage_ = stage;
+        }
+
+        {
+            std::lock_guard<std::mutex> tl(tel_mtx_);
+            telemetry_.processing_active = true;
+            // Monotonic progress so bar never jumps backward
+            telemetry_.processing_progress = std::max(telemetry_.processing_progress, std::clamp(progress, 0.02f, 0.99f));
+            telemetry_.processing_stage = stage;
+            telemetry_.processing_total_stages = total_stages;
+            telemetry_.processing_stage_label = stage_label;
+            telemetry_.processing_detail = detail;
+            telemetry_.processing_elapsed_sec = elapsed;
+            telemetry_.generated_png_count = png_count;
+            telemetry_.expected_png_count = expected_pngs;
+            telemetry_.status_text = stage_label;
+        }
     }
 
     void MeteorReceiver::updateSpectrumSettings(const AppConfig &cfg)
@@ -922,6 +1200,9 @@ namespace meteortrack
                 eof_detected_time_ = 0.0;
             }
         }
+
+        if (offline_running_ || finalizing_products_)
+            updateProcessingProgress();
 
         // Handle deferred product gallery refresh on UI thread (safe for OpenGL texture updates)
         std::string rescan_dir;
