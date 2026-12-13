@@ -4,6 +4,7 @@
 #include "gpredict_tracker.h"
 #include "meteor_receiver.h"
 #include "comm_pipeline_viz.h"
+#include "common/dsp/io/baseband_type.h"
 
 #include <atomic>
 #include <string>
@@ -77,7 +78,8 @@ namespace meteortrack
         std::string banner_msg_;
         bool show_offline_modal_ = false;
         char offline_file_buf_[512] = {};
-        int offline_format_idx_ = 0; // 0=wav(s16), 1=cf32, 2=cs16, 3=cs8, 4=cu8, 5=ziq
-        int offline_sr_khz_ = 1024;
+        dsp::BasebandType offline_bb_type_{dsp::CS_16};
+        uint64_t offline_sr_hz_ = 1024000;
+        std::string offline_detect_msg_;
     };
 }

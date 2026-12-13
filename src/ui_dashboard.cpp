@@ -3,6 +3,7 @@
 #include "imgui/imgui.h"
 #include "imgui/imgui_image.h"
 #include "common/image/io.h"
+#include "common/detect_header.h"
 #include "resources.h"
 
 #include <windows.h>
@@ -466,14 +467,20 @@ namespace meteortrack
             if (browseForBasebandFile(f))
             {
                 std::snprintf(offline_file_buf_, sizeof(offline_file_buf_), "%s", f.c_str());
-                std::string ext = fs::path(f).extension().string();
-                std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-                if (ext == ".wav") offline_format_idx_ = 0;
-                else if (ext == ".f32" || ext == ".cf32") offline_format_idx_ = 1;
-                else if (ext == ".c16" || ext == ".s16" || ext == ".cs16") offline_format_idx_ = 2;
-                else if (ext == ".s8" || ext == ".cs8") offline_format_idx_ = 3;
-                else if (ext == ".u8" || ext == ".cu8") offline_format_idx_ = 4;
-                else if (ext == ".ziq") offline_format_idx_ = 5;
+                HeaderInfo hdr = try_parse_header(f);
+                if (hdr.valid)
+                {
+                    if (hdr.samplerate > 0)
+                        offline_sr_hz_ = hdr.samplerate;
+                    if (!hdr.type.empty())
+                        offline_bb_type_ = hdr.type;
+                    offline_detect_msg_ = "Auto-detected from file header: " + std::string(offline_bb_type_) +
+                                          " @ " + std::to_string(offline_sr_hz_) + " Hz";
+                }
+                else
+                {
+                    offline_detect_msg_ = "Header not detected; verify format & sample rate below.";
+                }
                 show_offline_modal_ = true;
             }
         }
@@ -1113,16 +1120,35 @@ namespace meteortrack
             {
                 std::string f;
                 if (browseForBasebandFile(f))
+                {
                     std::snprintf(offline_file_buf_, sizeof(offline_file_buf_), "%s", f.c_str());
+                    HeaderInfo hdr = try_parse_header(f);
+                    if (hdr.valid)
+                    {
+                        if (hdr.samplerate > 0)
+                            offline_sr_hz_ = hdr.samplerate;
+                        if (!hdr.type.empty())
+                            offline_bb_type_ = hdr.type;
+                        offline_detect_msg_ = "Auto-detected from file header: " + std::string(offline_bb_type_) +
+                                              " @ " + std::to_string(offline_sr_hz_) + " Hz";
+                    }
+                    else
+                    {
+                        offline_detect_msg_ = "Header not detected; verify format & sample rate below.";
+                    }
+                }
             }
 
-            const char *formats[] = {"s16 (WAV / 16-bit)", "cf32 (32-bit float)", "cs16 (16-bit int)", "cs8 (8-bit signed)", "cu8 (8-bit unsigned RTL)", "ziq (SatDump ZIQ)"};
-            const char *fmt_ids[] = {"s16", "cf32", "cs16", "cs8", "cu8", "ziq"};
+            if (!offline_detect_msg_.empty())
+                ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.65f, 1.0f), "%s", offline_detect_msg_.c_str());
+
             ImGui::SetNextItemWidth(260.0f);
-            ImGui::Combo("Baseband Format", &offline_format_idx_, formats, 6);
-            ImGui::SetNextItemWidth(190.0f);
-            ImGui::InputInt("Sample Rate (kSPS)", &offline_sr_khz_, 64, 256);
-            offline_sr_khz_ = std::clamp(offline_sr_khz_, 100, 20000);
+            offline_bb_type_.draw_playback_combo("Baseband Format");
+
+            int sr_int = static_cast<int>(std::clamp<uint64_t>(offline_sr_hz_, 50000ULL, 30000000ULL));
+            ImGui::SetNextItemWidth(220.0f);
+            if (ImGui::InputInt("Sample Rate (Hz)", &sr_int, 10000, 100000))
+                offline_sr_hz_ = static_cast<uint64_t>(std::clamp(sr_int, 50000, 30000000));
 
             ImGui::TextDisabled("Active Pipeline: %s", cfg_.selected_pipeline.c_str());
             ImGui::Separator();
@@ -1130,8 +1156,8 @@ namespace meteortrack
             if (ImGui::Button("Start Decoding", ImVec2(140, 0)))
             {
                 std::string err;
-                if (!receiver_.startOfflineBaseband(offline_file_buf_, fmt_ids[offline_format_idx_],
-                                                    static_cast<uint64_t>(offline_sr_khz_) * 1000ULL, cfg_, err))
+                if (!receiver_.startOfflineBaseband(offline_file_buf_, std::string(offline_bb_type_),
+                                                    offline_sr_hz_, cfg_, err))
                 {
                     banner_msg_ = err;
                 }

@@ -561,7 +561,7 @@ namespace meteortrack
     {
         nlohmann::json params = nlohmann::json::object();
         params["samplerate"] = samplerate;
-        params["baseband_format"] = "cf32";
+        params["baseband_format"] = "f32";
         params["satellite_number"] = cfg.satellite_number_override;
         params["rs_usecheck"] = cfg.rs_usecheck;
         params["fill_missing"] = cfg.fill_missing;
