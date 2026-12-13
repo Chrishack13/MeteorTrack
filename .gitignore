@@ -1,0 +1,24 @@
+# Runtime user data, logs & captures
+satdump_user/
+captures/
+meteor_tles.txt
+meteortrack_config.json
+
+# Intermediate compiler object files (keep prebuilt build/MeteorTrack.exe & build/MeteorTrackTests.exe!)
+build/obj/
+build/CMakeFiles/
+build/CMakeCache.txt
+build/cmake_install.cmake
+build/*.ninja
+build/.ninja_*
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.log
+
+# IDE / OS metadata
+.vs/
+.vscode/
+.DS_Store
+Thumbs.db

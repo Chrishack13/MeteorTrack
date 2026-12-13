@@ -1,0 +1,204 @@
+#pragma once
+
+#include "app_config.h"
+#include "gpredict_tracker.h"
+#include "spectrum_waterfall.h"
+
+#include "core/pipeline.h"
+#include "core/live_pipeline.h"
+#include "common/dsp_source_sink/dsp_sample_source.h"
+#include "common/dsp/path/splitter.h"
+#include "common/dsp/fft/fft_pan.h"
+#include "common/dsp/utils/freq_shift.h"
+#include "common/widgets/image_view.h"
+#include "libs/ctpl/ctpl_stl.h"
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace meteortrack
+{
+    struct PipelineTelemetry
+    {
+        bool running = false;
+        bool finalizing = false;
+        bool offline_running = false;
+        std::string active_pipeline_name;
+        std::string status_text = "Idle";
+
+        // Demodulator stage
+        bool has_snr = false;
+        float snr_db = 0.0f;
+        float peak_snr_db = 0.0f;
+        float demod_freq_hz = 0.0f;
+
+        // Viterbi / FEC / Deframer stage
+        bool has_viterbi = false;
+        std::string viterbi_state = "NOSYNC";
+        float viterbi_ber = 0.5f;
+
+        bool has_deframer = false;
+        std::string deframer_state = "NOSYNC";
+
+        bool has_rs = false;
+        int rs_errors[4] = {-1, -1, -1, -1};
+        int rs_count = 0;
+
+        uint64_t total_cadus = 0;
+        std::string raw_stats_summary;
+    };
+
+    struct DecodedProduct
+    {
+        std::string name;
+        std::string category;
+        std::string full_path;
+        int priority = 0; // higher = shown first (RGB composites before raw channels)
+    };
+
+    class MeteorReceiver
+    {
+    public:
+        MeteorReceiver();
+        ~MeteorReceiver();
+
+        // Initialize SatDump core, plugins (meteor_support, rtlsdr_sdr_support, etc.), and pipelines
+        bool initialize(const std::string &satdump_root, bool headless = false);
+        bool isInitialized() const { return initialized_; }
+
+        // SDR Device discovery & control
+        void refreshDevices();
+        const std::vector<dsp::SourceDescriptor> &getDevices() const { return devices_; }
+        int getSelectedDeviceIndex() const { return selected_device_idx_; }
+        bool selectDevice(int index, const AppConfig &cfg);
+        void drawSourceControlUI();
+
+        bool startSource(const AppConfig &cfg);
+        void stopSource();
+        bool isSourceRunning() const { return source_running_.load(); }
+        uint64_t getCurrentSamplerate() const;
+        uint64_t getCurrentHwFrequency() const { return current_hw_freq_hz_; }
+
+        // Gpredict Doppler mitigation
+        void applyDoppler(const SatState &sat_state, const AppConfig &cfg);
+        double getAppliedNcoShiftHz() const { return applied_nco_shift_hz_.load(); }
+        double getTargetRxFreqHz() const { return target_rx_freq_hz_.load(); }
+
+        // Live SatDump Meteor pipeline
+        bool startLivePipeline(const AppConfig &cfg, std::string &err_out);
+        void stopLivePipeline();
+        bool isPipelineRunning() const { return pipeline_running_.load(); }
+        bool isFinalizingProducts() const { return finalizing_products_.load(); }
+
+        // Offline baseband file processing through SatDump Meteor pipeline
+        bool startOfflineBaseband(const std::string &baseband_path,
+                                  const std::string &baseband_type,
+                                  uint64_t samplerate,
+                                  const AppConfig &cfg,
+                                  std::string &err_out);
+        bool isOfflineRunning() const { return offline_running_.load(); }
+
+        // UI widgets & telemetry (called on UI thread)
+        void updateSpectrumSettings(const AppConfig &cfg);
+        void retuneNominalFrequency(const AppConfig &cfg);
+        bool drawFFT(ImVec2 size, double &clicked_freq_hz);
+        void drawWaterfall(ImVec2 size);
+        void drawColormapLegend(ImVec2 size);
+        void setSpectrumSpanHz(double span_hz);
+        void setPeakHold(bool enable);
+        bool getPeakHold() const;
+        void drawPipelineModuleUIs();
+        PipelineTelemetry getTelemetry();
+
+        // Decoded Meteor image products gallery
+        void scanProductsDirectory(const std::string &dir_path);
+        const std::vector<DecodedProduct> &getProducts() const { return products_; }
+        int getSelectedProductIndex() const { return selected_product_idx_; }
+        bool selectProduct(int index);
+        void drawSelectedProduct(ImVec2 size);
+        std::string getLastOutputDirectory() const;
+        std::vector<std::string> getRecentLogs(size_t max_lines = 40) const;
+
+        // Live IQ callback for Communications Pipeline Visualizer (Eye Diagram, I/Q, Constellation)
+        void setIQTappedCallback(std::function<void(const complex_t *, int, double, double)> cb);
+
+        // Exposed for automated testing
+        static bool hasMeteorPipelinesLoaded();
+
+    private:
+        void initVisualWidgets(const AppConfig &cfg);
+        void parseModuleStatsLocked(const nlohmann::json &stats_json, PipelineTelemetry &tel);
+        void appendLog(const std::string &msg);
+        nlohmann::json buildPipelineParameters(const AppConfig &cfg, uint64_t samplerate) const;
+        void runCaduToProductsAsync(satdump::Pipeline pipeline,
+                                    std::string cadu_file,
+                                    std::string out_dir,
+                                    nlohmann::json params);
+
+        bool initialized_ = false;
+        bool headless_ = false;
+        std::string satdump_root_;
+
+        // Thread pool for SatDump LivePipeline
+        ctpl::thread_pool thread_pool_{8};
+
+        // SDR source & DSP chain
+        std::vector<dsp::SourceDescriptor> devices_;
+        int selected_device_idx_ = -1;
+        std::shared_ptr<dsp::DSPSampleSource> source_;
+        std::shared_ptr<dsp::SplitterBlock> splitter_;
+        std::shared_ptr<dsp::FFTPanBlock> fft_pan_;
+        std::shared_ptr<dsp::FreqShiftBlock> doppler_shifter_;
+
+        std::atomic<bool> source_running_{false};
+        std::atomic<bool> pipeline_running_{false};
+        std::atomic<bool> finalizing_products_{false};
+        std::atomic<bool> offline_running_{false};
+
+        uint64_t current_hw_freq_hz_ = 137900000;
+        std::atomic<double> applied_nco_shift_hz_{0.0};
+        std::atomic<double> target_rx_freq_hz_{137900000.0};
+
+        // SatDump live & offline pipelines
+        std::mutex pipeline_mtx_;
+        std::unique_ptr<satdump::LivePipeline> live_pipeline_;
+        satdump::Pipeline active_pipeline_;
+        nlohmann::json active_pipeline_params_;
+        std::string active_output_dir_;
+
+        std::shared_ptr<std::vector<std::shared_ptr<ProcessingModule>>> offline_modules_;
+        std::shared_ptr<std::mutex> offline_modules_mtx_;
+        std::thread finalize_thread_;
+        std::thread offline_thread_;
+        std::thread iq_tap_thread_;
+        std::atomic<bool> iq_tap_running_{false};
+        std::mutex iq_cb_mtx_;
+        std::function<void(const complex_t *, int, double, double)> iq_tap_cb_;
+
+        // Synced zoomable Spectrum & Waterfall widget
+        static constexpr int MAX_FFT_SIZE = 16384;
+        std::unique_ptr<SpectrumWaterfallWidget> spec_wf_;
+        int current_fft_size_ = 2048;
+        int current_fft_rate_ = 25;
+        double last_stats_poll_ = 0.0;
+
+        // Product gallery & viewer
+        std::mutex products_mtx_;
+        std::vector<DecodedProduct> products_;
+        int selected_product_idx_ = -1;
+        std::unique_ptr<ImageViewWidget> image_view_;
+        std::string last_output_dir_;
+        bool pending_product_rescan_ = false;
+        std::string pending_rescan_dir_;
+
+        // Telemetry & activity log
+        mutable std::mutex log_mtx_;
+        std::vector<std::string> logs_;
+        std::mutex tel_mtx_;
+        PipelineTelemetry telemetry_;
+    };
+}
