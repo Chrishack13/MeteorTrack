@@ -38,6 +38,7 @@ namespace meteortrack
         std::array<std::array<float, EYE_SAMPLES>, EYE_TRACES> eye_q{};
         int eye_trace_count = 0;
         std::vector<complex_t> constellation;
+        bool constellation_from_demod = false;
 
         // Stage 4: Soft Bits -> Hard Decisions -> Viterbi K=7 r=1/2 -> Deframer
         std::vector<int8_t> soft_bits;

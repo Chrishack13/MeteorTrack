@@ -53,6 +53,11 @@ namespace meteortrack
         uint64_t total_cadus = 0;
         std::string raw_stats_summary;
 
+        // Real carrier-locked, OQPSK-aligned, clock-recovered symbols from SatDump PSKDemodModule
+        bool has_demod_constellation = false;
+        std::vector<complex_t> demod_constellation;
+        std::vector<int8_t> demod_soft_bits;
+
         // Real-time Processing & Image Generation Progress (Offline Baseband & CADU -> PNG)
         bool processing_active = false;
         float processing_progress = 0.0f; // 0.0 .. 1.0

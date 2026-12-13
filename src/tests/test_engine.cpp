@@ -127,6 +127,90 @@ int main(int argc, char **argv)
         return (saw_eof && !rx.getProducts().empty()) ? 0 : 1;
     }
 
+    if (argc >= 3 && std::string(argv[1]) == "--verify-lock")
+    {
+        std::string wav_path = argv[2];
+        MeteorReceiver rx;
+        if (!rx.initialize(SATDUMP_SDK_ROOT, true))
+            return 1;
+        AppConfig cfg;
+        cfg.selected_pipeline = "meteor_m2-x_lrpt";
+        cfg.doppler_mode = DopplerMode::Disabled;
+        cfg.dc_block = true;
+        cfg.rs_usecheck = true;
+        cfg.fill_missing = false;
+
+        int file_idx = -1;
+        for (int i = 0; i < static_cast<int>(rx.getDevices().size()); ++i)
+            if (rx.getDevices()[i].source_type == "file")
+                file_idx = i;
+        if (file_idx < 0 || !rx.selectDevice(file_idx, cfg))
+            return 1;
+        auto sfs = rx.getFileSource();
+        if (!sfs || !sfs->loadFile(wav_path))
+            return 1;
+        sfs->setFastPlayback(true);
+        sfs->setLoopPlayback(false);
+        sfs->requestSeekPercent(40.0f);
+
+        if (!rx.startSource(cfg))
+            return 1;
+        std::string err;
+        if (!rx.startLivePipeline(cfg, err))
+            return 1;
+
+        bool vit_ok = false, def_ok = false, rs_ok = false, cadu_ok = false, four_dot_ok = false;
+        PipelineTelemetry best{};
+        double best_quad_ratio = 0.0;
+        for (int i = 0; i < 30; ++i)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            auto t = rx.getTelemetry();
+            if (t.viterbi_state == "SYNCED") vit_ok = true;
+            if (t.deframer_state == "SYNCED") def_ok = true;
+            if (t.has_rs && t.rs_errors[0] >= 0) rs_ok = true;
+            if (t.total_cadus > 0) cadu_ok = true;
+            if (t.has_demod_constellation && !t.demod_constellation.empty())
+            {
+                int in_corners = 0;
+                int q_cnt[4] = {0, 0, 0, 0};
+                for (const auto &pt : t.demod_constellation)
+                {
+                    if (std::abs(pt.real) > 0.30f && std::abs(pt.imag) > 0.30f)
+                        in_corners++;
+                    int qi = (pt.real >= 0 ? 1 : 0) + (pt.imag >= 0 ? 2 : 0);
+                    q_cnt[qi]++;
+                }
+                double ratio = double(in_corners) / double(t.demod_constellation.size());
+                if (ratio > best_quad_ratio)
+                {
+                    best_quad_ratio = ratio;
+                    best = t;
+                }
+                if (ratio > 0.70 && q_cnt[0] > 10 && q_cnt[1] > 10 && q_cnt[2] > 10 && q_cnt[3] > 10)
+                    four_dot_ok = true;
+            }
+            if (vit_ok && def_ok && rs_ok && cadu_ok && four_dot_ok)
+                break;
+        }
+        std::cout << "[LOCK CHECK] SNR=" << best.snr_db << "dB | VIT=" << best.viterbi_state
+                  << " (BER=" << (best.viterbi_ber * 100.0f) << "%) | DEF=" << best.deframer_state
+                  << " | RS=[" << best.rs_errors[0] << "," << best.rs_errors[1] << "," << best.rs_errors[2] << "," << best.rs_errors[3]
+                  << "] | CADUs=" << best.total_cadus
+                  << " | 4-Dot Corner Ratio=" << (best_quad_ratio * 100.0) << "%\n";
+
+        std::string out_dir = rx.getLastOutputDirectory();
+        rx.stopSource();
+        while (rx.isFinalizingProducts())
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (!out_dir.empty())
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(out_dir, ec);
+        }
+        return (vit_ok && def_ok && rs_ok && cadu_ok && four_dot_ok) ? 0 : 1;
+    }
+
     if (argc >= 3 && std::string(argv[1]) == "--decode-cadu")
     {
         std::string cadu_dir = argv[2];

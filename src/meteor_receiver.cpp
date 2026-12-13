@@ -9,6 +9,7 @@
 #include "core/style.h"
 #include "common/colormaps.h"
 #include "common/image/io.h"
+#include "modules/ccsds/module_ccsds_conv_concat_decoder.h"
 #include "imgui/imgui.h"
 
 #include <algorithm>
@@ -95,6 +96,74 @@ namespace meteortrack
             }
             return score;
         }
+        // Protected-member accessors for SatDump's live PSKDemodModule & CCSDSConvConcatDecoderModule
+        // (lets MeteorTrack display SatDump's exact carrier-locked 4-dot OQPSK/QPSK symbols, soft bits,
+        // per-block RS(255,223) error counts, and live deframer state with zero extra DSP overhead).
+        struct CcsdsModuleInspector : public ccsds::CCSDSConvConcatDecoderModule
+        {
+            static void extract(const ProcessingModule *base, PipelineTelemetry &tel)
+            {
+                const auto *m = static_cast<const CcsdsModuleInspector *>(base);
+                if (!m)
+                    return;
+
+                // Exact Viterbi lock
+                tel.has_viterbi = true;
+                tel.viterbi_ber = m->viterbi_ber;
+                tel.viterbi_state = (m->viterbi_lock != 0) ? "SYNCED" : "NOSYNC";
+
+                // Exact CCSDS Deframer state
+                if (m->deframer)
+                {
+                    tel.has_deframer = true;
+                    int st = m->deframer->getState();
+                    if (st == m->deframer->STATE_SYNCED)
+                        tel.deframer_state = "SYNCED";
+                    else if (st == m->deframer->STATE_SYNCING)
+                        tel.deframer_state = "SYNCING";
+                    else
+                        tel.deframer_state = "NOSYNC";
+                }
+
+                // Exact per-interleaver Reed-Solomon RS(255,223) error counts (0..16 corrected, -1 = fail)
+                if (m->d_rs_interleaving_depth > 0 && m->d_rs_interleaving_depth <= 10)
+                {
+                    tel.has_rs = true;
+                    tel.rs_count = std::min(4, m->d_rs_interleaving_depth);
+                    for (int i = 0; i < tel.rs_count; ++i)
+                        tel.rs_errors[i] = m->errors[i];
+                }
+
+                // Exact carrier-locked, OQPSK-aligned, clock-recovered soft symbols from PSKDemodModule!
+                if (m->soft_buffer && m->d_buffer_size >= 64)
+                {
+                    int max_pairs = std::min(300, m->d_buffer_size / 2);
+                    int step = std::max(1, (m->d_buffer_size / 2) / max_pairs);
+                    tel.demod_constellation.clear();
+                    tel.demod_constellation.reserve(max_pairs);
+                    tel.demod_soft_bits.clear();
+                    tel.demod_soft_bits.reserve(96);
+
+                    bool any_nonzero = false;
+                    for (int p = 0; p < max_pairs && (p * step * 2 + 1) < m->d_buffer_size; ++p)
+                    {
+                        int idx = p * step * 2;
+                        int8_t si = m->soft_buffer[idx];
+                        int8_t sq = m->soft_buffer[idx + 1];
+                        if (si != 0 || sq != 0)
+                            any_nonzero = true;
+                        tel.demod_constellation.emplace_back(static_cast<float>(si) / 127.0f,
+                                                             static_cast<float>(sq) / 127.0f);
+                        if (tel.demod_soft_bits.size() < 96)
+                        {
+                            tel.demod_soft_bits.push_back(si);
+                            tel.demod_soft_bits.push_back(sq);
+                        }
+                    }
+                    tel.has_demod_constellation = any_nonzero;
+                }
+            }
+        };
     }
 
     MeteorReceiver::MeteorReceiver()
@@ -1340,23 +1409,56 @@ namespace meteortrack
                 tel.has_viterbi = true;
                 tel.viterbi_ber = v["viterbi_ber"].get<float>();
             }
-            if (v.contains("viterbi_state") && v["viterbi_state"].is_string())
+            if (v.contains("viterbi_lock"))
+            {
+                tel.has_viterbi = true;
+                bool locked = false;
+                if (v["viterbi_lock"].is_boolean())
+                    locked = v["viterbi_lock"].get<bool>();
+                else if (v["viterbi_lock"].is_number())
+                    locked = (v["viterbi_lock"].get<int>() != 0);
+                tel.viterbi_state = locked ? "SYNCED" : "NOSYNC";
+            }
+            else if (v.contains("viterbi_state") && v["viterbi_state"].is_string())
             {
                 tel.has_viterbi = true;
                 tel.viterbi_state = v["viterbi_state"].get<std::string>();
             }
-            if (v.contains("deframer_state") && v["deframer_state"].is_string())
+
+            if (v.contains("deframer_lock"))
+            {
+                tel.has_deframer = true;
+                bool locked = false;
+                if (v["deframer_lock"].is_boolean())
+                    locked = v["deframer_lock"].get<bool>();
+                else if (v["deframer_lock"].is_number())
+                    locked = (v["deframer_lock"].get<int>() != 0);
+                tel.deframer_state = locked ? "SYNCED" : "NOSYNC";
+            }
+            else if (v.contains("deframer_state") && v["deframer_state"].is_string())
             {
                 tel.has_deframer = true;
                 tel.deframer_state = v["deframer_state"].get<std::string>();
             }
-            if (v.contains("rs_avg") && v["rs_avg"].is_array())
+
+            if (v.contains("rs_avg"))
             {
-                tel.has_rs = true;
-                tel.rs_count = std::min(4, static_cast<int>(v["rs_avg"].size()));
-                for (int i = 0; i < tel.rs_count; ++i)
-                    if (v["rs_avg"][i].is_number_integer())
-                        tel.rs_errors[i] = v["rs_avg"][i].get<int>();
+                if (v["rs_avg"].is_array())
+                {
+                    tel.has_rs = true;
+                    tel.rs_count = std::min(4, static_cast<int>(v["rs_avg"].size()));
+                    for (int i = 0; i < tel.rs_count; ++i)
+                        if (v["rs_avg"][i].is_number())
+                            tel.rs_errors[i] = static_cast<int>(std::lround(v["rs_avg"][i].get<double>()));
+                }
+                else if (v["rs_avg"].is_number())
+                {
+                    tel.has_rs = true;
+                    int avg_e = static_cast<int>(std::lround(v["rs_avg"].get<double>()));
+                    tel.rs_count = 4;
+                    for (int i = 0; i < 4; ++i)
+                        tel.rs_errors[i] = avg_e;
+                }
             }
             if (v.contains("total_cadus") && v["total_cadus"].is_number_unsigned())
                 tel.total_cadus = v["total_cadus"].get<uint64_t>();
@@ -1368,7 +1470,7 @@ namespace meteortrack
         if (pipeline_running_)
         {
             double now = GpredictTracker::nowUnixSeconds();
-            if ((now - last_stats_poll_) >= 0.10)
+            if ((now - last_stats_poll_) >= 0.08)
             {
                 last_stats_poll_ = now;
                 std::lock_guard<std::mutex> pl(pipeline_mtx_);
@@ -1377,6 +1479,26 @@ namespace meteortrack
                     live_pipeline_->updateModuleStats();
                     std::lock_guard<std::mutex> tl(tel_mtx_);
                     parseModuleStatsLocked(live_pipeline_->stats, telemetry_);
+
+                    // Extract exact live 4-dot constellation, soft bits, per-block RS errors, and deframer state
+                    telemetry_.has_demod_constellation = false;
+                    for (const auto &mod : live_pipeline_->modules)
+                    {
+                        if (!mod) continue;
+                        std::string id = mod->getIDM();
+                        if (id == "ccsds_conv_concat_decoder")
+                            CcsdsModuleInspector::extract(mod.get(), telemetry_);
+                    }
+
+                    // Live CADU count from the active output .cadu file (1024 bytes per Meteor CCSDS CADU)
+                    if (!active_output_dir_.empty() && !active_pipeline_.name.empty())
+                    {
+                        std::error_code ec;
+                        fs::path cadu_p = fs::path(active_output_dir_) / (active_pipeline_.name + ".cadu");
+                        uint64_t sz = fs::file_size(cadu_p, ec);
+                        if (!ec && sz > 0)
+                            telemetry_.total_cadus = sz / 1024ULL;
+                    }
                     return telemetry_;
                 }
             }

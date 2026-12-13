@@ -149,9 +149,9 @@ namespace meteortrack
             for (const auto &c : filt)
                 pwr += static_cast<double>(c.real) * c.real + static_cast<double>(c.imag) * c.imag;
             float rms = static_cast<float>(std::sqrt(std::max(1e-12, pwr / static_cast<double>(filt.size()))));
-            float gain = 0.72f / rms;
+            float gain = 0.78f / rms;
 
-            // 1. Time-domain I/Q waveform
+            // 1. Time-domain I/Q waveform (pre-Costas baseband I/Q)
             int wn = std::min<int>(160, static_cast<int>(filt.size()));
             snap_.wave_i.resize(wn);
             snap_.wave_q.resize(wn);
@@ -161,18 +161,76 @@ namespace meteortrack
                 snap_.wave_q[i] = std::clamp(filt[i].imag * gain, -2.0f, 2.0f);
             }
 
-            // 2. Eye Diagram (2-symbol overlaid traces from real baseband)
+            // Carrier phase derotation + OQPSK T/2 Q-delay alignment for crisp open Eye Diagram!
+            bool is_oqpsk = (snap_.modulation.find("OQPSK") != std::string::npos);
+            std::vector<complex_t> eye_sig(filt.size());
+            {
+                // Apply residual demod frequency offset + lightweight 4th-order Costas phase tracker
+                double init_df = real_tel.has_snr ? static_cast<double>(real_tel.demod_freq_hz) : 0.0;
+                double dphi = -2.0 * kPi * init_df / sr;
+                double phase = 0.0;
+                double freq = dphi;
+                const double alpha = 0.035;
+                const double beta = 0.0004;
+
+                for (size_t i = 0; i < filt.size(); ++i)
+                {
+                    float cs = static_cast<float>(std::cos(phase));
+                    float sn = static_cast<float>(std::sin(phase));
+                    float zr = (filt[i].real * cs - filt[i].imag * sn) * gain;
+                    float zi = (filt[i].real * sn + filt[i].imag * cs) * gain;
+                    eye_sig[i] = complex_t(zr, zi);
+
+                    // QPSK/OQPSK Costas phase detector (locks to +/-0.707 axes)
+                    float err = ((zr >= 0.0f ? 1.0f : -1.0f) * zi - (zi >= 0.0f ? 1.0f : -1.0f) * zr);
+                    err = std::clamp(err, -1.5f, 1.5f);
+                    freq = std::clamp(freq + beta * err, -0.15, 0.15);
+                    phase += freq + alpha * err;
+                }
+
+                // In OQPSK, Q is offset by half a symbol (T/2); align I & Q for eye/constellation display
+                if (is_oqpsk && sps >= 2.0)
+                {
+                    int half_sym = std::max(1, static_cast<int>(std::round(0.5 * sps)));
+                    for (size_t i = eye_sig.size() - 1; i >= static_cast<size_t>(half_sym); --i)
+                        eye_sig[i].imag = eye_sig[i - half_sym].imag;
+                }
+            }
+
+            // Find optimal symbol-strobe timing offset in [0, sps) (maximizes |I|+|Q| eye opening at 25% & 75%)
+            double best_phase = 0.0;
+            double best_energy = -1.0;
+            int n_start = std::min<int>(static_cast<int>(eye_sig.size()) / 3, std::max(lpf_len * 2, 128));
+            for (int ph = 0; ph < 8; ++ph)
+            {
+                double off = (sps * ph) / 8.0;
+                double e = 0.0;
+                int cnt = 0;
+                for (double p = n_start + off; p + 1.0 < static_cast<double>(eye_sig.size()) && cnt < 40; p += sps, ++cnt)
+                {
+                    int idx = static_cast<int>(p);
+                    e += std::abs(eye_sig[idx].real) + std::abs(eye_sig[idx].imag);
+                }
+                if (e > best_energy)
+                {
+                    best_energy = e;
+                    best_phase = off;
+                }
+            }
+
+            // 2. Eye Diagram (2-symbol overlaid traces aligned so eye opens at 25% and 75% strobe lines)
             int traces = 0;
-            double pos = static_cast<double>(lpf_len);
-            while (traces < CommStageSnapshot::EYE_TRACES && (pos + 2.0 * sps + 2.0) < static_cast<double>(filt.size()))
+            double pos = static_cast<double>(n_start) + best_phase - 0.5 * sps;
+            if (pos < 0.0) pos += sps;
+            while (traces < CommStageSnapshot::EYE_TRACES && (pos + 2.0 * sps + 2.0) < static_cast<double>(eye_sig.size()))
             {
                 for (int k = 0; k < CommStageSnapshot::EYE_SAMPLES; ++k)
                 {
                     double idx = pos + (2.0 * sps) * (static_cast<double>(k) / static_cast<double>(CommStageSnapshot::EYE_SAMPLES - 1));
                     int i0 = static_cast<int>(idx);
                     float frac = static_cast<float>(idx - i0);
-                    float ri = (filt[i0].real * (1.0f - frac) + filt[i0 + 1].real * frac) * gain;
-                    float rq = (filt[i0].imag * (1.0f - frac) + filt[i0 + 1].imag * frac) * gain;
+                    float ri = eye_sig[i0].real * (1.0f - frac) + eye_sig[i0 + 1].real * frac;
+                    float rq = eye_sig[i0].imag * (1.0f - frac) + eye_sig[i0 + 1].imag * frac;
                     snap_.eye_i[traces][k] = std::clamp(ri, -2.0f, 2.0f);
                     snap_.eye_q[traces][k] = std::clamp(rq, -2.0f, 2.0f);
                 }
@@ -181,27 +239,45 @@ namespace meteortrack
             }
             snap_.eye_trace_count = traces;
 
-            // 3. Symbol-spaced constellation scatter
-            snap_.constellation.clear();
-            for (double p = static_cast<double>(lpf_len); p < static_cast<double>(filt.size()) && snap_.constellation.size() < 320; p += sps)
+            // 3. Fallback pre-reception constellation (from Costas-aligned baseband IQ)
+            if (!real_tel.has_demod_constellation)
             {
-                int idx = static_cast<int>(p);
-                snap_.constellation.emplace_back(std::clamp(filt[idx].real * gain, -2.0f, 2.0f),
-                                                 std::clamp(filt[idx].imag * gain, -2.0f, 2.0f));
-            }
+                snap_.constellation_from_demod = false;
+                snap_.constellation.clear();
+                for (double p = static_cast<double>(n_start) + best_phase;
+                     p < static_cast<double>(eye_sig.size()) && snap_.constellation.size() < 280;
+                     p += sps)
+                {
+                    int idx = static_cast<int>(p);
+                    snap_.constellation.emplace_back(std::clamp(eye_sig[idx].real, -1.6f, 1.6f),
+                                                     std::clamp(eye_sig[idx].imag, -1.6f, 1.6f));
+                }
 
-            // 4. Live soft/hard symbol decisions
-            snap_.soft_bits.clear();
-            snap_.raw_bits.clear();
-            for (size_t i = 0; i < std::min<size_t>(48, snap_.constellation.size()); ++i)
-            {
-                int8_t si = static_cast<int8_t>(std::clamp(snap_.constellation[i].real * 110.0f, -127.0f, 127.0f));
-                int8_t sq = static_cast<int8_t>(std::clamp(snap_.constellation[i].imag * 110.0f, -127.0f, 127.0f));
-                snap_.soft_bits.push_back(si);
-                snap_.soft_bits.push_back(sq);
-                snap_.raw_bits.push_back(si >= 0 ? 1 : 0);
-                snap_.raw_bits.push_back(sq >= 0 ? 1 : 0);
+                snap_.soft_bits.clear();
+                snap_.raw_bits.clear();
+                for (size_t i = 0; i < std::min<size_t>(48, snap_.constellation.size()); ++i)
+                {
+                    int8_t si = static_cast<int8_t>(std::clamp(snap_.constellation[i].real * 110.0f, -127.0f, 127.0f));
+                    int8_t sq = static_cast<int8_t>(std::clamp(snap_.constellation[i].imag * 110.0f, -127.0f, 127.0f));
+                    snap_.soft_bits.push_back(si);
+                    snap_.soft_bits.push_back(sq);
+                    snap_.raw_bits.push_back(si >= 0 ? 1 : 0);
+                    snap_.raw_bits.push_back(sq >= 0 ? 1 : 0);
+                }
             }
+        }
+
+        // When SatDump PSKDemodModule is live, show its EXACT carrier-locked, OQPSK-aligned,
+        // clock-recovered 4-dot constellation & real soft-decision Viterbi input bits!
+        if (real_tel.has_demod_constellation && !real_tel.demod_constellation.empty())
+        {
+            snap_.constellation_from_demod = true;
+            snap_.constellation = real_tel.demod_constellation;
+            snap_.soft_bits = real_tel.demod_soft_bits;
+            snap_.raw_bits.clear();
+            snap_.raw_bits.reserve(snap_.soft_bits.size());
+            for (int8_t b : snap_.soft_bits)
+                snap_.raw_bits.push_back(b >= 0 ? 1 : 0);
         }
 
         // Merge REAL SatDump LivePipeline / Offline pipeline telemetry
@@ -358,13 +434,17 @@ namespace meteortrack
 
         if (snap_.active)
         {
-            float scale = side * 0.38f;
+            float scale = snap_.constellation_from_demod ? (side * 0.42f) : (side * 0.36f);
+            ImU32 dot_col = snap_.constellation_from_demod ? IM_COL32(75, 255, 175, 220) : IM_COL32(90, 220, 255, 185);
             for (const auto &pt : snap_.constellation)
             {
                 float px = std::clamp(c.x + pt.real * scale, p0.x + 2.0f, p1.x - 2.0f);
                 float py = std::clamp(c.y - pt.imag * scale, p0.y + 2.0f, p1.y - 2.0f);
-                dl->AddCircleFilled(ImVec2(px, py), 1.8f, IM_COL32(90, 235, 255, 200));
+                dl->AddCircleFilled(ImVec2(px, py), 1.9f, dot_col);
             }
+            const char *tag = snap_.constellation_from_demod ? "COSTAS LOCK" : "PRE-DEMOD IQ";
+            ImU32 tag_col = snap_.constellation_from_demod ? IM_COL32(75, 255, 165, 235) : IM_COL32(170, 195, 220, 185);
+            dl->AddText(ImVec2(p0.x + 4.0f, p0.y + 2.0f), tag_col, tag);
         }
         dl->AddRect(p0, p1, IM_COL32(45, 70, 100, 180), 3.0f);
         ImGui::Dummy(ImVec2(avail.x, side));
@@ -452,7 +532,10 @@ namespace meteortrack
         {
             if (i > 0) ImGui::SameLine(0.0f, 6.0f);
             int e = snap_.rs_errors[i];
-            float frac = (!snap_.has_rs) ? 0.0f : (e < 0 ? 1.0f : std::clamp(static_cast<float>(e) / 16.0f, 0.0f, 1.0f));
+            float frac = (!snap_.has_rs) ? 0.0f
+                       : (e < 0) ? 1.0f
+                       : (e == 0) ? 1.0f
+                                  : std::clamp(1.0f - static_cast<float>(e) / 16.0f, 0.12f, 1.0f);
             ImVec4 col = (!snap_.has_rs) ? ImVec4(0.24f, 0.28f, 0.34f, 1.0f)
                        : (e < 0) ? ImVec4(0.75f, 0.18f, 0.20f, 1.0f)
                        : (e == 0) ? ImVec4(0.12f, 0.62f, 0.32f, 1.0f)
@@ -461,7 +544,8 @@ namespace meteortrack
             char lbl[32];
             if (!snap_.has_rs) std::snprintf(lbl, sizeof(lbl), "RS%d: --", i);
             else if (e < 0) std::snprintf(lbl, sizeof(lbl), "RS%d: FAIL", i);
-            else std::snprintf(lbl, sizeof(lbl), "RS%d: %d/16", i, e);
+            else if (e == 0) std::snprintf(lbl, sizeof(lbl), "RS%d: OK (0)", i);
+            else std::snprintf(lbl, sizeof(lbl), "RS%d: %d fix", i, e);
 
             ImGui::PushStyleColor(ImGuiCol_PlotHistogram, col);
             ImGui::ProgressBar(frac, ImVec2(bar_w, 18.0f), lbl);
