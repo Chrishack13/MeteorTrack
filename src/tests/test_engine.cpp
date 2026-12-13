@@ -2,13 +2,21 @@
 #include "gpredict_tracker.h"
 #include "meteor_receiver.h"
 #include "common/dsp/utils/freq_shift.h"
+#include "common/dsp/path/splitter.h"
+#include "common/dsp/fft/fft_pan.h"
 #include "common/dsp/buffer.h"
 #include "common/dsp_source_sink/dsp_sample_source.h"
+#include "core/live_pipeline.h"
+#include "libs/ctpl/ctpl_stl.h"
 
 #include <windows.h>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <complex>
+#include <filesystem>
 #include <iostream>
+#include <thread>
 #include <vector>
 
 using namespace meteortrack;
@@ -114,6 +122,114 @@ int main()
         double dc_mag = std::hypot(dc_re, dc_im) / std::max(1, got);
         std::cout << "    FreqShiftBlock(-5000 Hz) on +5000 Hz tone -> DC magnitude = " << dc_mag << " (expected ~1.0)\n";
         CHECK(dc_mag > 0.95, "SatDump FreqShiftBlock(-f) cancels +f Doppler shift accurately to DC");
+    }
+
+    // 5. End-to-End Live Reception Stress Test (SplitterBlock -> FFT + FreqShiftBlock -> SatDump LivePipeline)
+    // Verifies zero deadlock when enabling/disabling Meteor live pipeline while FFT keeps streaming!
+    {
+        const double sr = 1024000.0;
+        const int blk = 16384;
+        auto sdr_stream = std::make_shared<dsp::stream<complex_t>>(blk);
+        auto splitter = std::make_shared<dsp::SplitterBlock>(sdr_stream);
+        splitter->set_main_enabled(false);
+        splitter->add_output("fft");
+        splitter->add_output("meteor");
+        splitter->set_enabled("fft", true);
+        splitter->set_enabled("meteor", false);
+
+        auto fft_pan = std::make_shared<dsp::FFTPanBlock>(splitter->get_output("fft"));
+        fft_pan->set_fft_settings(2048, static_cast<uint64_t>(sr), 25);
+        std::atomic<int> fft_frames{0};
+        fft_pan->on_fft = [&](float *) { fft_frames.fetch_add(1); };
+
+        splitter->start();
+        fft_pan->start();
+
+        // Producer thread simulating live RTL-SDR IQ samples @ ~1 MSPS
+        std::atomic<bool> prod_run{true};
+        std::atomic<int> prod_blocks{0};
+        std::thread producer([&]() {
+            while (prod_run.load())
+            {
+                for (int i = 0; i < blk; ++i)
+                {
+                    float v = (i & 1) ? 0.1f : -0.1f;
+                    sdr_stream->writeBuf[i] = complex_t(v, -v);
+                }
+                if (!sdr_stream->swap(blk))
+                    break;
+                prod_blocks.fetch_add(1);
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+        });
+
+        // Wait a bit for FFT frames before live pipeline starts
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        int fft_before = fft_frames.load();
+        CHECK(fft_before > 0, "Live FFT streams cleanly before starting Meteor pipeline");
+
+        // Now start SatDump METEOR M2-x 72k OQPSK LivePipeline using exact MeteorReceiver sequence
+        auto pipe_opt = satdump::getPipelineFromName("meteor_m2-x_lrpt");
+        CHECK(pipe_opt.has_value(), "Fetched meteor_m2-x_lrpt for live streaming test");
+        std::string test_out = "satdump_user/test_live_out";
+        std::filesystem::create_directories(test_out);
+
+        nlohmann::json params = {
+            {"samplerate", static_cast<uint64_t>(sr)},
+            {"baseband_format", "cf32"},
+            {"satellite_number", "Auto"},
+            {"rs_usecheck", true},
+            {"fill_missing", false},
+            {"dc_block", false},
+            {"iq_swap", false}
+        };
+
+        ctpl::thread_pool tp(6);
+        auto live_pipe = std::make_unique<satdump::LivePipeline>(pipe_opt.value(), params, test_out);
+
+        splitter->set_enabled("meteor", false);
+        splitter->reset_output("meteor");
+        auto doppler_shifter = std::make_shared<dsp::FreqShiftBlock>(splitter->get_output("meteor"), sr, -50000.0);
+        doppler_shifter->start();
+        live_pipe->start(doppler_shifter->output_stream, tp, false);
+        splitter->set_enabled("meteor", true);
+
+        // Stream live for 600ms while polling stats & updating Doppler shift!
+        int fft_start = fft_frames.load();
+        int blocks_start = prod_blocks.load();
+        for (int t = 0; t < 6; ++t)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            doppler_shifter->set_freq(sr, -50000.0 - t * 25.0);
+            live_pipe->updateModuleStats();
+        }
+        int fft_during = fft_frames.load() - fft_start;
+        int blocks_during = prod_blocks.load() - blocks_start;
+        std::cout << "    During live Meteor reception: produced " << blocks_during
+                  << " IQ blocks, FFT delivered " << fft_during << " new frames\n";
+        CHECK(blocks_during >= 10, "SDR stream keeps flowing with zero deadlock during live Meteor reception");
+        CHECK(fft_during >= 3, "Spectrum/Waterfall FFT keeps updating during live Meteor reception");
+
+        // Clean stop sequence
+        splitter->set_enabled("meteor", false);
+        doppler_shifter->stop();
+        live_pipe->stop();
+        live_pipe.reset();
+        doppler_shifter.reset();
+
+        // Confirm FFT still flows AFTER stopping live reception!
+        int fft_after_start = fft_frames.load();
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        int fft_after = fft_frames.load() - fft_after_start;
+        CHECK(fft_after >= 2, "Spectrum/Waterfall continues streaming cleanly after stopping live reception");
+
+        prod_run.store(false);
+        sdr_stream->stopWriter();
+        if (producer.joinable())
+            producer.join();
+        splitter->stop();
+        fft_pan->stop();
+        std::filesystem::remove_all(test_out);
     }
 
     std::cout << "\n=== Verification Complete: " << (g_failures == 0 ? "ALL PASSED" : "FAILURES DETECTED") << " ===\n";

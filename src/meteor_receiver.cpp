@@ -339,14 +339,12 @@ namespace meteortrack
                 spec_wf_->setCenterFrequency(static_cast<double>(current_hw_freq_hz_), static_cast<double>(sr));
             }
 
-            // Phase-coherent Gpredict Doppler baseband NCO shifter
-            double init_shift = -dc_off;
-            doppler_shifter_ = std::make_shared<dsp::FreqShiftBlock>(splitter_->get_output("meteor"), static_cast<double>(sr), init_shift);
-            applied_nco_shift_hz_.store(init_shift);
+            // Keep Doppler NCO shift tracked (doppler_shifter_ is created fresh when live reception starts
+            // so it always binds to the freshly reset SplitterBlock "meteor" stream with zero deadlock!)
+            applied_nco_shift_hz_.store(-dc_off);
 
             splitter_->start();
             fft_pan_->start();
-            doppler_shifter_->start();
 
             // Lightweight non-blocking IQ tap thread for live I/Q waveform & Eye Diagram
             auto viz_stream = splitter_->get_output("viz");
@@ -414,14 +412,19 @@ namespace meteortrack
                 iq_tap_thread_.join();
             if (fft_pan_)
                 fft_pan_->stop();
-            if (doppler_shifter_)
-                doppler_shifter_->stop();
+            {
+                std::lock_guard<std::mutex> dlk(doppler_mtx_);
+                if (doppler_shifter_)
+                {
+                    doppler_shifter_->stop();
+                    doppler_shifter_.reset();
+                }
+            }
         }
         catch (...)
         {
         }
 
-        doppler_shifter_.reset();
         fft_pan_.reset();
         splitter_.reset();
         appendLog("Stopped SDR stream");
@@ -496,14 +499,20 @@ namespace meteortrack
                 nco_shift = -f_bb;
             }
 
-            if (doppler_shifter_)
-                doppler_shifter_->set_freq(static_cast<double>(sr), nco_shift);
+            {
+                std::lock_guard<std::mutex> dlk(doppler_mtx_);
+                if (doppler_shifter_)
+                    doppler_shifter_->set_freq(static_cast<double>(sr), nco_shift);
+            }
             applied_nco_shift_hz_.store(nco_shift);
         }
         else if (cfg.doppler_mode == DopplerMode::HardwareRetune)
         {
-            if (doppler_shifter_)
-                doppler_shifter_->set_freq(static_cast<double>(sr), 0.0);
+            {
+                std::lock_guard<std::mutex> dlk(doppler_mtx_);
+                if (doppler_shifter_)
+                    doppler_shifter_->set_freq(static_cast<double>(sr), 0.0);
+            }
             applied_nco_shift_hz_.store(0.0);
 
             if (std::abs(target_rx - static_cast<double>(current_hw_freq_hz_)) >= std::max(10.0, cfg.hw_retune_step_hz))
@@ -526,8 +535,11 @@ namespace meteortrack
                 dc_off = 0.0;
             }
             double nco_shift = -dc_off;
-            if (doppler_shifter_)
-                doppler_shifter_->set_freq(static_cast<double>(sr), nco_shift);
+            {
+                std::lock_guard<std::mutex> dlk(doppler_mtx_);
+                if (doppler_shifter_)
+                    doppler_shifter_->set_freq(static_cast<double>(sr), nco_shift);
+            }
             applied_nco_shift_hz_.store(nco_shift);
         }
     }
@@ -582,9 +594,25 @@ namespace meteortrack
             last_output_dir_ = out_dir;
 
             live_pipeline_ = std::make_unique<satdump::LivePipeline>(active_pipeline_, params, out_dir);
+
+            // CRITICAL: Reset "meteor" output FIRST, then bind a FRESH FreqShiftBlock directly to that
+            // new stream, start both FreqShiftBlock and LivePipeline so consumers are actively draining,
+            // and ONLY THEN enable SplitterBlock's "meteor" output (prevents stream-swap deadlock!).
+            splitter_->set_enabled("meteor", false);
             splitter_->reset_output("meteor");
+            auto meteor_stream = splitter_->get_output("meteor");
+            double init_shift = applied_nco_shift_hz_.load();
+
+            std::shared_ptr<dsp::stream<complex_t>> pipeline_in;
+            {
+                std::lock_guard<std::mutex> dlk(doppler_mtx_);
+                doppler_shifter_ = std::make_shared<dsp::FreqShiftBlock>(meteor_stream, static_cast<double>(sr), init_shift);
+                doppler_shifter_->start();
+                pipeline_in = doppler_shifter_->output_stream;
+            }
+
+            live_pipeline_->start(pipeline_in, thread_pool_, false);
             splitter_->set_enabled("meteor", true);
-            live_pipeline_->start(doppler_shifter_->output_stream, thread_pool_, false);
 
             pipeline_running_.store(true);
             {
@@ -625,6 +653,15 @@ namespace meteortrack
             if (splitter_)
                 splitter_->set_enabled("meteor", false);
 
+            // Stop FreqShiftBlock first so its output stream cleanly signals EOF to LivePipeline
+            {
+                std::lock_guard<std::mutex> dlk(doppler_mtx_);
+                if (doppler_shifter_)
+                {
+                    try { doppler_shifter_->stop(); } catch (...) {}
+                }
+            }
+
             if (live_pipeline_)
             {
                 try
@@ -639,6 +676,11 @@ namespace meteortrack
                     appendLog(std::string("Warning stopping live pipeline: ") + e.what());
                 }
                 live_pipeline_.reset();
+            }
+
+            {
+                std::lock_guard<std::mutex> dlk(doppler_mtx_);
+                doppler_shifter_.reset();
             }
 
             finished_pipeline = active_pipeline_;

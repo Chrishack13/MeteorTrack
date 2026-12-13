@@ -152,6 +152,7 @@ namespace meteortrack
         std::shared_ptr<dsp::DSPSampleSource> source_;
         std::shared_ptr<dsp::SplitterBlock> splitter_;
         std::shared_ptr<dsp::FFTPanBlock> fft_pan_;
+        std::mutex doppler_mtx_;
         std::shared_ptr<dsp::FreqShiftBlock> doppler_shifter_;
 
         std::atomic<bool> source_running_{false};
