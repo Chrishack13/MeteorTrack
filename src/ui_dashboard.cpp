@@ -658,7 +658,7 @@ namespace meteortrack
     void MissionDashboard::drawDopplerCard()
     {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.12f, 0.17f, 1.0f));
-        ImGui::BeginChild("DopplerCard", ImVec2(0, 168.0f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::BeginChild("DopplerCard", ImVec2(0, 192.0f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
         ImGui::TextColored(ImVec4(0.35f, 0.88f, 1.0f, 1.0f), "DOPPLER ENGINE");
         ImGui::SameLine();
@@ -696,10 +696,18 @@ namespace meteortrack
             cfg_.save();
         }
 
-        if (ImGui::Checkbox("DC-Spike Offset (50 kHz)", &cfg_.use_dc_offset))
+        if (ImGui::Checkbox("DC Block (Remove Spike)", &cfg_.dc_block))
+        {
+            receiver_.setDCBlockEnabled(cfg_.dc_block);
             cfg_.save();
-        ImGui::SameLine();
-        if (ImGui::Checkbox("Auto-Rx AOS", &cfg_.auto_record_on_aos))
+        }
+        ImGui::SameLine(0.0f, 10.0f);
+        if (ImGui::Checkbox("LO Offset 50k", &cfg_.use_dc_offset))
+        {
+            receiver_.retuneNominalFrequency(cfg_);
+            cfg_.save();
+        }
+        if (ImGui::Checkbox("Auto-Record on AOS (El >= 5 deg)", &cfg_.auto_record_on_aos))
             cfg_.save();
 
         ImGui::EndChild();
@@ -792,9 +800,9 @@ namespace meteortrack
             cfg_.save();
         }
 
-        // Native SatDump RTL-SDR controls with comfortable height
+        // Native SatDump RTL-SDR controls with comfortable height so Samplerate & Bias-Tee don't clip
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.06f, 0.08f, 0.11f, 1.0f));
-        ImGui::BeginChild("SdrNativeControls", ImVec2(0, 142.0f), true);
+        ImGui::BeginChild("SdrNativeControls", ImVec2(0, 182.0f), true);
         receiver_.drawSourceControlUI();
         ImGui::EndChild();
         ImGui::PopStyleColor();

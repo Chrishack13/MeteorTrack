@@ -7,6 +7,7 @@
 #include "core/pipeline.h"
 #include "core/live_pipeline.h"
 #include "common/dsp_source_sink/dsp_sample_source.h"
+#include "common/dsp/block.h"
 #include "common/dsp/path/splitter.h"
 #include "common/dsp/fft/fft_pan.h"
 #include "common/dsp/utils/freq_shift.h"
@@ -60,6 +61,68 @@ namespace meteortrack
         int priority = 0; // higher = shown first (RGB composites before raw channels)
     };
 
+    // Real-time toggleable single-pole IIR IQ DC spike remover (runs before SplitterBlock
+    // so the RTL-SDR center DC spike is eliminated from Spectrum, Waterfall, I/Q tap, and Demodulator!)
+    class DCBlockerBlock : public dsp::Block<complex_t, complex_t>
+    {
+    public:
+        DCBlockerBlock(std::shared_ptr<dsp::stream<complex_t>> input, bool enabled = true, float alpha = 0.0005f)
+            : dsp::Block<complex_t, complex_t>(input), enabled_(enabled), alpha_(alpha)
+        {
+        }
+
+        void set_enabled(bool en) { enabled_.store(en); }
+        bool is_enabled() const { return enabled_.load(); }
+
+    private:
+        void work() override
+        {
+            while (should_run)
+            {
+                int n = input_stream->read();
+                if (n <= 0)
+                {
+                    input_stream->flush();
+                    continue;
+                }
+
+                const bool en = enabled_.load();
+                const float a = alpha_;
+                const float oma = 1.0f - a;
+                float acc_r = acc_r_;
+                float acc_i = acc_i_;
+
+                if (en)
+                {
+                    for (int i = 0; i < n; ++i)
+                    {
+                        float xr = input_stream->readBuf[i].real;
+                        float xi = input_stream->readBuf[i].imag;
+                        acc_r = acc_r * oma + xr * a;
+                        acc_i = acc_i * oma + xi * a;
+                        output_stream->writeBuf[i].real = xr - acc_r;
+                        output_stream->writeBuf[i].imag = xi - acc_i;
+                    }
+                    acc_r_ = acc_r;
+                    acc_i_ = acc_i;
+                }
+                else
+                {
+                    std::memcpy(output_stream->writeBuf, input_stream->readBuf, static_cast<size_t>(n) * sizeof(complex_t));
+                }
+
+                input_stream->flush();
+                if (!output_stream->swap(n))
+                    break;
+            }
+        }
+
+        std::atomic<bool> enabled_{true};
+        float alpha_ = 0.0005f;
+        float acc_r_ = 0.0f;
+        float acc_i_ = 0.0f;
+    };
+
     class MeteorReceiver
     {
     public:
@@ -105,6 +168,7 @@ namespace meteortrack
         // UI widgets & telemetry (called on UI thread)
         void updateSpectrumSettings(const AppConfig &cfg);
         void retuneNominalFrequency(const AppConfig &cfg);
+        void setDCBlockEnabled(bool enable);
         bool drawFFT(ImVec2 size, double &clicked_freq_hz);
         void drawWaterfall(ImVec2 size);
         void drawColormapLegend(ImVec2 size);
@@ -150,6 +214,7 @@ namespace meteortrack
         std::vector<dsp::SourceDescriptor> devices_;
         int selected_device_idx_ = -1;
         std::shared_ptr<dsp::DSPSampleSource> source_;
+        std::shared_ptr<DCBlockerBlock> dc_blocker_;
         std::shared_ptr<dsp::SplitterBlock> splitter_;
         std::shared_ptr<dsp::FFTPanBlock> fft_pan_;
         std::mutex doppler_mtx_;

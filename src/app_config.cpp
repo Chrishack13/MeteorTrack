@@ -62,6 +62,7 @@ namespace meteortrack
             samplerate = j.value("samplerate", samplerate);
             dc_offset_hz = j.value("dc_offset_hz", dc_offset_hz);
             use_dc_offset = j.value("use_dc_offset", use_dc_offset);
+            dc_block = j.value("dc_block", dc_block);
 
             doppler_mode = static_cast<DopplerMode>(j.value("doppler_mode", static_cast<int>(doppler_mode)));
             hw_retune_step_hz = j.value("hw_retune_step_hz", hw_retune_step_hz);
@@ -103,6 +104,7 @@ namespace meteortrack
                 {"samplerate", samplerate},
                 {"dc_offset_hz", dc_offset_hz},
                 {"use_dc_offset", use_dc_offset},
+                {"dc_block", dc_block},
                 {"doppler_mode", static_cast<int>(doppler_mode)},
                 {"hw_retune_step_hz", hw_retune_step_hz},
                 {"min_pass_el_deg", min_pass_el_deg},

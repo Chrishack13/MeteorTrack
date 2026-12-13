@@ -570,16 +570,16 @@ namespace meteortrack
             }
         }
 
-        // Top-right span/zoom HUD badge
+        // Top-left span/zoom HUD badge (stays clear of centered RX/TX markers!)
         {
             char span_hud[64];
             if (vis_span >= 1e6)
-                std::snprintf(span_hud, sizeof(span_hud), "Span: %.2f MHz (%.1fx) | Wheel: Zoom | Click: Tune", vis_span / 1e6, zoom_factor);
+                std::snprintf(span_hud, sizeof(span_hud), "Span: %.2f MHz (%.1fx) | Wheel: Zoom", vis_span / 1e6, zoom_factor);
             else
-                std::snprintf(span_hud, sizeof(span_hud), "Span: %.0f kHz (%.1fx) | Wheel: Zoom | R-Drag: Pan", vis_span / 1e3, zoom_factor);
+                std::snprintf(span_hud, sizeof(span_hud), "Span: %.0f kHz (%.1fx) | R-Drag: Pan", vis_span / 1e3, zoom_factor);
             float tw = ImGui::CalcTextSize(span_hud).x;
-            dl->AddRectFilled(ImVec2(plot1.x - tw - 10, plot0.y + 2), ImVec2(plot1.x - 2, plot0.y + 18), IM_COL32(8, 13, 22, 190), 3.0f);
-            dl->AddText(ImVec2(plot1.x - tw - 6, plot0.y + 3), IM_COL32(165, 205, 240, 230), span_hud);
+            dl->AddRectFilled(ImVec2(plot0.x + 4, plot0.y + 2), ImVec2(plot0.x + tw + 12, plot0.y + 18), IM_COL32(8, 13, 22, 195), 3.0f);
+            dl->AddText(ImVec2(plot0.x + 8, plot0.y + 3), IM_COL32(165, 205, 240, 230), span_hud);
         }
 
         dl->PopClipRect();

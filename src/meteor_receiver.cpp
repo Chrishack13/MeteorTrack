@@ -311,7 +311,10 @@ namespace meteortrack
 
             source_->start();
 
-            splitter_ = std::make_shared<dsp::SplitterBlock>(source_->output_stream);
+            // Place live IQ DC blocker right at the SDR output so the center DC spike is
+            // eliminated from Spectrum, Waterfall, I/Q tap, Eye Diagram, AND Meteor demodulator!
+            dc_blocker_ = std::make_shared<DCBlockerBlock>(source_->output_stream, cfg.dc_block, 0.0005f);
+            splitter_ = std::make_shared<dsp::SplitterBlock>(dc_blocker_->output_stream);
             splitter_->set_main_enabled(false);
             splitter_->add_output("fft");
             splitter_->add_output("meteor");
@@ -343,6 +346,7 @@ namespace meteortrack
             // so it always binds to the freshly reset SplitterBlock "meteor" stream with zero deadlock!)
             applied_nco_shift_hz_.store(-dc_off);
 
+            dc_blocker_->start();
             splitter_->start();
             fft_pan_->start();
 
@@ -402,6 +406,8 @@ namespace meteortrack
         {
             if (source_)
                 source_->stop();
+            if (dc_blocker_)
+                dc_blocker_->stop();
             if (splitter_)
             {
                 auto vs = splitter_->get_output("viz");
@@ -427,7 +433,14 @@ namespace meteortrack
 
         fft_pan_.reset();
         splitter_.reset();
+        dc_blocker_.reset();
         appendLog("Stopped SDR stream");
+    }
+
+    void MeteorReceiver::setDCBlockEnabled(bool enable)
+    {
+        if (dc_blocker_)
+            dc_blocker_->set_enabled(enable);
     }
 
     void MeteorReceiver::retuneNominalFrequency(const AppConfig &cfg)

@@ -124,6 +124,46 @@ int main()
         CHECK(dc_mag > 0.95, "SatDump FreqShiftBlock(-f) cancels +f Doppler shift accurately to DC");
     }
 
+    // 4b. DCBlockerBlock Verification (eliminates RTL-SDR center DC spike)
+    {
+        const int N = 16384;
+        auto in_stream = std::make_shared<dsp::stream<complex_t>>(N);
+        DCBlockerBlock dcb(in_stream, true, 0.001f);
+        dcb.start();
+
+        for (int n = 0; n < N; ++n)
+        {
+            double ang = 2.0 * 3.14159265358979323846 * 5000.0 * n / 100000.0;
+            in_stream->writeBuf[n] = complex_t(0.5f + 0.25f * static_cast<float>(std::cos(ang)),
+                                               -0.3f + 0.25f * static_cast<float>(std::sin(ang)));
+        }
+        in_stream->swap(N);
+
+        int got = dcb.output_stream->read();
+        // Measure residual DC on second half (after IIR converges)
+        double rem_r = 0.0, rem_i = 0.0, ac_pwr = 0.0;
+        int start = got / 2;
+        int cnt = std::max(1, got - start);
+        for (int n = start; n < got; ++n)
+        {
+            float r = dcb.output_stream->readBuf[n].real;
+            float im = dcb.output_stream->readBuf[n].imag;
+            rem_r += r;
+            rem_i += im;
+            ac_pwr += r * r + im * im;
+        }
+        dcb.output_stream->flush();
+        in_stream->stopWriter();
+        dcb.stop();
+
+        double residual_dc = std::hypot(rem_r, rem_i) / cnt;
+        double rms_ac = std::sqrt(ac_pwr / cnt);
+        std::cout << "    DCBlockerBlock: input DC=0.583 -> residual DC=" << residual_dc
+                  << ", preserved AC RMS=" << rms_ac << " (expected ~0.25)\n";
+        CHECK(residual_dc < 0.01, "DCBlockerBlock eliminates RTL-SDR center DC spike");
+        CHECK(rms_ac > 0.22 && rms_ac < 0.28, "DCBlockerBlock preserves AC signal amplitude untouched");
+    }
+
     // 5. End-to-End Live Reception Stress Test (SplitterBlock -> FFT + FreqShiftBlock -> SatDump LivePipeline)
     // Verifies zero deadlock when enabling/disabling Meteor live pipeline while FFT keeps streaming!
     {

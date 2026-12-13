@@ -51,8 +51,9 @@ namespace meteortrack
         // RF / SDR settings
         double nominal_freq_hz = 137900000.0;
         uint64_t samplerate = 1024000;
-        double dc_offset_hz = 50000.0; // Offset HW tune by -50 kHz so DC spike stays out of Meteor passband
+        double dc_offset_hz = 50000.0; // Offset HW tune by -50 kHz so LO stays outside Meteor passband
         bool use_dc_offset = true;
+        bool dc_block = true;          // Real-time IIR IQ DC blocker (eliminates center DC spike!)
 
         // Gpredict Doppler mitigation
         DopplerMode doppler_mode = DopplerMode::BasebandNCO;
