@@ -392,12 +392,22 @@ namespace meteortrack
                 bool sel = (p.id == cfg_.selected_pipeline);
                 if (ImGui::Selectable(p.label.c_str(), sel))
                 {
+                    bool was_running = receiver_.isPipelineRunning();
                     cfg_.selected_pipeline = p.id;
                     cfg_.nominal_freq_hz = p.default_freq_hz;
                     cfg_.samplerate = p.default_samplerate;
                     receiver_.retuneNominalFrequency(cfg_);
                     force_recompute_ = true;
                     cfg_.save();
+                    if (was_running)
+                    {
+                        receiver_.stopLivePipeline();
+                        std::string err;
+                        if (!receiver_.startLivePipeline(cfg_, err))
+                            banner_msg_ = err;
+                        else
+                            banner_msg_ = "Switched live pipeline to " + p.label;
+                    }
                 }
             }
             ImGui::EndCombo();
