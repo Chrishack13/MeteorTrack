@@ -500,7 +500,12 @@ namespace meteortrack
         {
             std::string dir;
             if (browseForFolder(dir))
+            {
                 receiver_.scanProductsDirectory(dir);
+                // If folder only has a .cadu file (no PNGs yet), automatically build the PNGs!
+                if (receiver_.getProducts().empty())
+                    receiver_.decodeCaduDirectory(dir, cfg_);
+            }
         }
 
         ImGui::SameLine(0.0f, 4.0f);
@@ -797,13 +802,28 @@ namespace meteortrack
             {
                 std::string lbl = devs[i].name + " [" + devs[i].source_type + "]";
                 if (ImGui::Selectable(lbl.c_str(), i == sel_idx))
+                {
+                    if (devs[i].source_type == "file")
+                    {
+                        cfg_.doppler_mode = DopplerMode::Disabled;
+                        banner_msg_ = "File Source selected (Doppler set to Off for recorded baseband)";
+                    }
+                    else if (devs[i].source_type == "rtlsdr" && cfg_.doppler_mode == DopplerMode::Disabled)
+                    {
+                        cfg_.doppler_mode = DopplerMode::BasebandNCO;
+                    }
                     receiver_.selectDevice(i, cfg_);
+                }
             }
             ImGui::EndCombo();
         }
         ImGui::SameLine(0.0f, 4.0f);
         if (ImGui::Button("Open", ImVec2(58.0f, 0.0f)) && sel_idx >= 0)
+        {
+            if (devs[sel_idx].source_type == "file")
+                cfg_.doppler_mode = DopplerMode::Disabled;
             receiver_.selectDevice(sel_idx, cfg_);
+        }
         ImGui::SameLine(0.0f, 4.0f);
         if (ImGui::Button("Scan", ImVec2(58.0f, 0.0f)))
             receiver_.refreshDevices();
@@ -817,9 +837,9 @@ namespace meteortrack
             cfg_.save();
         }
 
-        // Native SatDump RTL-SDR controls with comfortable height so Samplerate & Bias-Tee don't clip
+        // Native SatDump RTL-SDR / SafeFileSource controls with comfortable height so nothing clips
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.06f, 0.08f, 0.11f, 1.0f));
-        ImGui::BeginChild("SdrNativeControls", ImVec2(0, 182.0f), true);
+        ImGui::BeginChild("SdrNativeControls", ImVec2(0, 198.0f), true);
         receiver_.drawSourceControlUI();
         ImGui::EndChild();
         ImGui::PopStyleColor();
@@ -1058,11 +1078,31 @@ namespace meteortrack
     {
         ImGui::BeginChild("RightProductsCol", ImVec2(width, height), true, ImGuiWindowFlags_NoScrollbar);
 
-        ImGui::TextColored(ImVec4(0.55f, 0.80f, 1.0f, 1.0f), "METEOR MSU-MR IMAGERY & COMPOSITES");
+        ImGui::TextColored(ImVec4(0.55f, 0.80f, 1.0f, 1.0f), "METEOR MSU-MR IMAGERY");
+        const auto &prods = receiver_.getProducts();
+        int sel_p = receiver_.getSelectedProductIndex();
+        int img_w = 0, img_h = 0;
+        receiver_.getSelectedImageSize(img_w, img_h);
+        if (img_w > 0 && img_h > 0)
+        {
+            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::TextDisabled("(%dx%d)", img_w, img_h);
+        }
+
         std::string out_dir = receiver_.getLastOutputDirectory();
         if (!out_dir.empty())
         {
-            ImGui::SameLine(ImGui::GetContentRegionAvail().x - 70.0f);
+            float btn_right = ImGui::GetWindowContentRegionMax().x;
+            float offset = (sel_p >= 0 && sel_p < static_cast<int>(prods.size())) ? 124.0f : 56.0f;
+            ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4.0f, btn_right - offset));
+            if (sel_p >= 0 && sel_p < static_cast<int>(prods.size()))
+            {
+                if (ImGui::SmallButton("Open PNG"))
+                {
+                    ShellExecuteA(nullptr, "open", fs::absolute(prods[sel_p].full_path).string().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
+                ImGui::SameLine(0.0f, 4.0f);
+            }
             if (ImGui::SmallButton("Folder"))
             {
                 ShellExecuteA(nullptr, "open", fs::absolute(out_dir).string().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -1080,18 +1120,34 @@ namespace meteortrack
         receiver_.drawSelectedProduct(ImVec2(avail_w, viewer_h));
 
         ImGui::Spacing();
-        const auto &prods = receiver_.getProducts();
-        ImGui::Text("Decoded Products (%zu)", prods.size());
+        static bool show_all_variants = false;
+        int primary_count = 0;
+        for (const auto &p : prods)
+            if (p.is_primary) primary_count++;
+
+        ImGui::Text("Meteor Photos (%d key / %zu total)", primary_count, prods.size());
+        ImGui::SameLine();
+        ImGui::Checkbox("All variants", &show_all_variants);
+
         ImGui::BeginChild("ProductsList", ImVec2(avail_w, list_h), true);
-        int sel_p = receiver_.getSelectedProductIndex();
         for (int i = 0; i < static_cast<int>(prods.size()); ++i)
         {
-            std::string label = "[" + prods[i].category + "] " + prods[i].name;
-            if (ImGui::Selectable(label.c_str(), i == sel_p))
+            if (!show_all_variants && !prods[i].is_primary)
+                continue;
+            std::string label = prods[i].display_name.empty()
+                                ? ("[" + prods[i].category + "] " + prods[i].name)
+                                : prods[i].display_name;
+            if (ImGui::Selectable((label + "##prod" + std::to_string(i)).c_str(), i == sel_p, ImGuiSelectableFlags_AllowDoubleClick))
+            {
                 receiver_.selectProduct(i);
+                if (ImGui::IsMouseDoubleClicked(0))
+                    ShellExecuteA(nullptr, "open", fs::absolute(prods[i].full_path).string().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s\n(Double-click to open full PNG)", prods[i].full_path.c_str());
         }
         if (prods.empty())
-            ImGui::TextDisabled("Waiting for decoded Meteor PNG/JPG products...");
+            ImGui::TextDisabled("Waiting for decoded Meteor PNG photos (press STOP RECEPTION or Process Baseband)...");
         ImGui::EndChild();
 
         ImGui::Spacing();

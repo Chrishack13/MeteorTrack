@@ -36,6 +36,7 @@ cl.exe /nologo /std:c++17 /O2 /MD /MP /EHsc /bigobj /utf-8 /c ^
   src\app_config.cpp ^
   src\gpredict_tracker.cpp ^
   src\meteor_receiver.cpp ^
+  src\safe_file_source.cpp ^
   src\spectrum_waterfall.cpp ^
   src\tests\test_engine.cpp
 if errorlevel 1 exit /b 1
@@ -58,7 +59,7 @@ echo [4/4] Linking MeteorTrack.exe and MeteorTrackTests.exe...
 link.exe /nologo /MANIFEST:NO /OUT:build\MeteorTrack.exe ^
   build\obj\sgp4sdp4.obj build\obj\sgp_in.obj build\obj\sgp_math.obj ^
   build\obj\sgp_obs.obj build\obj\sgp_time.obj build\obj\solar.obj ^
-  build\obj\app_config.obj build\obj\gpredict_tracker.obj build\obj\meteor_receiver.obj build\obj\spectrum_waterfall.obj ^
+  build\obj\app_config.obj build\obj\gpredict_tracker.obj build\obj\meteor_receiver.obj build\obj\safe_file_source.obj build\obj\spectrum_waterfall.obj ^
   build\obj\main.obj build\obj\ui_dashboard.obj build\obj\comm_pipeline_viz.obj ^
   build\obj\imgui_impl_win32.obj build\obj\imgui_impl_opengl3.obj ^
   "%SATDUMP%\bin\satdump_core.lib" ^
@@ -68,10 +69,10 @@ if errorlevel 1 exit /b 1
 link.exe /nologo /MANIFEST:NO /OUT:build\MeteorTrackTests.exe ^
   build\obj\sgp4sdp4.obj build\obj\sgp_in.obj build\obj\sgp_math.obj ^
   build\obj\sgp_obs.obj build\obj\sgp_time.obj build\obj\solar.obj ^
-  build\obj\app_config.obj build\obj\gpredict_tracker.obj build\obj\meteor_receiver.obj build\obj\spectrum_waterfall.obj ^
+  build\obj\app_config.obj build\obj\gpredict_tracker.obj build\obj\meteor_receiver.obj build\obj\safe_file_source.obj build\obj\spectrum_waterfall.obj ^
   build\obj\test_engine.obj ^
   "%SATDUMP%\bin\satdump_core.lib" ^
-  winhttp.lib
+  winhttp.lib comdlg32.lib
 if errorlevel 1 exit /b 1
 
 echo.

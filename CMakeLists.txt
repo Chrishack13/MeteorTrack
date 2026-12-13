@@ -53,6 +53,7 @@ add_library(meteortrack_core STATIC
     src/app_config.cpp
     src/gpredict_tracker.cpp
     src/meteor_receiver.cpp
+    src/safe_file_source.cpp
     src/spectrum_waterfall.cpp
 )
 target_include_directories(meteortrack_core PUBLIC
@@ -66,6 +67,7 @@ target_link_libraries(meteortrack_core PUBLIC
     gpredict_sgpsdp
     "${SATDUMP_ROOT}/bin/satdump_core.lib"
     winhttp
+    comdlg32
 )
 
 # ------------------------------------------------------------------------------

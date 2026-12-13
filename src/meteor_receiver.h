@@ -2,6 +2,7 @@
 
 #include "app_config.h"
 #include "gpredict_tracker.h"
+#include "safe_file_source.h"
 #include "spectrum_waterfall.h"
 
 #include "core/pipeline.h"
@@ -56,13 +57,19 @@ namespace meteortrack
     struct DecodedProduct
     {
         std::string name;
+        std::string display_name;
         std::string category;
         std::string full_path;
-        int priority = 0; // higher = shown first (RGB composites before raw channels)
+        int priority = 0;
+        bool is_primary = false; // clean curated Earth photo (221, 124, MCIR, MSA, main channels)
     };
 
-    // Real-time toggleable single-pole IIR IQ DC spike remover (runs before SplitterBlock
-    // so the RTL-SDR center DC spike is eliminated from Spectrum, Waterfall, I/Q tap, and Demodulator!)
+    // Real-time toggleable single-pole IIR IQ DC spike remover + NaN/Inf/chunk-size guard.
+    // Runs right after SDR / FileSource so:
+    //  1) The RTL-SDR center DC spike is removed across Spectrum, Waterfall, I/Q tap & Demodulator.
+    //  2) Any non-finite/corrupt float produced during WAV FileSource seek or EOF wrap is zeroed
+    //     before it can corrupt MMClockRecoveryBlock and crash PSKDemodModule::process().
+    //  3) Large blocks are safely chunked to <= 4096 samples so PSKDemodModule's sym_buffer never overflows.
     class DCBlockerBlock : public dsp::Block<complex_t, complex_t>
     {
     public:
@@ -75,12 +82,22 @@ namespace meteortrack
         bool is_enabled() const { return enabled_.load(); }
 
     private:
+        static inline float sanitizeSample(float v)
+        {
+            if (!std::isfinite(v) || v > 10.0f || v < -10.0f)
+                return 0.0f;
+            return v;
+        }
+
         void work() override
         {
+            constexpr int MAX_CHUNK = 4096;
             while (should_run)
             {
                 int n = input_stream->read();
-                if (n <= 0)
+                if (n < 0)
+                    break;
+                if (n == 0)
                 {
                     input_stream->flush();
                     continue;
@@ -89,30 +106,47 @@ namespace meteortrack
                 const bool en = enabled_.load();
                 const float a = alpha_;
                 const float oma = 1.0f - a;
-                float acc_r = acc_r_;
-                float acc_i = acc_i_;
+                float acc_r = std::isfinite(acc_r_) ? acc_r_ : 0.0f;
+                float acc_i = std::isfinite(acc_i_) ? acc_i_ : 0.0f;
 
-                if (en)
+                int offset = 0;
+                bool stopped = false;
+                while (offset < n && should_run)
                 {
-                    for (int i = 0; i < n; ++i)
+                    int chunk = std::min(MAX_CHUNK, n - offset);
+                    if (en)
                     {
-                        float xr = input_stream->readBuf[i].real;
-                        float xi = input_stream->readBuf[i].imag;
-                        acc_r = acc_r * oma + xr * a;
-                        acc_i = acc_i * oma + xi * a;
-                        output_stream->writeBuf[i].real = xr - acc_r;
-                        output_stream->writeBuf[i].imag = xi - acc_i;
+                        for (int i = 0; i < chunk; ++i)
+                        {
+                            float xr = sanitizeSample(input_stream->readBuf[offset + i].real);
+                            float xi = sanitizeSample(input_stream->readBuf[offset + i].imag);
+                            acc_r = acc_r * oma + xr * a;
+                            acc_i = acc_i * oma + xi * a;
+                            output_stream->writeBuf[i].real = xr - acc_r;
+                            output_stream->writeBuf[i].imag = xi - acc_i;
+                        }
                     }
-                    acc_r_ = acc_r;
-                    acc_i_ = acc_i;
-                }
-                else
-                {
-                    std::memcpy(output_stream->writeBuf, input_stream->readBuf, static_cast<size_t>(n) * sizeof(complex_t));
+                    else
+                    {
+                        for (int i = 0; i < chunk; ++i)
+                        {
+                            output_stream->writeBuf[i].real = sanitizeSample(input_stream->readBuf[offset + i].real);
+                            output_stream->writeBuf[i].imag = sanitizeSample(input_stream->readBuf[offset + i].imag);
+                        }
+                    }
+
+                    if (!output_stream->swap(chunk))
+                    {
+                        stopped = true;
+                        break;
+                    }
+                    offset += chunk;
                 }
 
+                acc_r_ = std::isfinite(acc_r) ? acc_r : 0.0f;
+                acc_i_ = std::isfinite(acc_i) ? acc_i : 0.0f;
                 input_stream->flush();
-                if (!output_stream->swap(n))
+                if (stopped)
                     break;
             }
         }
@@ -138,6 +172,8 @@ namespace meteortrack
         const std::vector<dsp::SourceDescriptor> &getDevices() const { return devices_; }
         int getSelectedDeviceIndex() const { return selected_device_idx_; }
         bool selectDevice(int index, const AppConfig &cfg);
+        bool isFileSourceSelected() const { return safe_file_source_ != nullptr; }
+        std::shared_ptr<SafeFileSource> getFileSource() const { return safe_file_source_; }
         void drawSourceControlUI();
 
         bool startSource(const AppConfig &cfg);
@@ -180,9 +216,11 @@ namespace meteortrack
 
         // Decoded Meteor image products gallery
         void scanProductsDirectory(const std::string &dir_path);
+        bool decodeCaduDirectory(const std::string &dir_path, const AppConfig &cfg);
         const std::vector<DecodedProduct> &getProducts() const { return products_; }
         int getSelectedProductIndex() const { return selected_product_idx_; }
         bool selectProduct(int index);
+        void getSelectedImageSize(int &w, int &h) const { w = selected_img_w_; h = selected_img_h_; }
         void drawSelectedProduct(ImVec2 size);
         std::string getLastOutputDirectory() const;
         std::vector<std::string> getRecentLogs(size_t max_lines = 40) const;
@@ -214,6 +252,9 @@ namespace meteortrack
         std::vector<dsp::SourceDescriptor> devices_;
         int selected_device_idx_ = -1;
         std::shared_ptr<dsp::DSPSampleSource> source_;
+        std::shared_ptr<SafeFileSource> safe_file_source_;
+        bool eof_auto_stopped_ = false;
+        double eof_detected_time_ = 0.0;
         std::shared_ptr<DCBlockerBlock> dc_blocker_;
         std::shared_ptr<dsp::SplitterBlock> splitter_;
         std::shared_ptr<dsp::FFTPanBlock> fft_pan_;
@@ -256,6 +297,8 @@ namespace meteortrack
         std::mutex products_mtx_;
         std::vector<DecodedProduct> products_;
         int selected_product_idx_ = -1;
+        int selected_img_w_ = 0;
+        int selected_img_h_ = 0;
         std::unique_ptr<ImageViewWidget> image_view_;
         std::string last_output_dir_;
         bool pending_product_rescan_ = false;

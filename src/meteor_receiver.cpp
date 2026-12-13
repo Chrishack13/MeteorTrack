@@ -42,20 +42,57 @@ namespace meteortrack
             return s;
         }
 
-        int scoreProductPriority(const std::string &rel_path)
+        int scoreProductPriority(const std::string &rel_path, bool &is_primary_out, std::string &pretty_name_out)
         {
             std::string lo = toLowerCopy(rel_path);
+            bool filled = (lo.find("filled") != std::string::npos);
+            bool corrected = (lo.find("corrected") != std::string::npos);
+            bool has_map = (lo.find("_map") != std::string::npos);
+
+            is_primary_out = false;
             int score = 10;
-            if (lo.find("filled") != std::string::npos) score += 25;
-            if (lo.find("rgb") != std::string::npos) score += 50;
-            if (lo.find("221") != std::string::npos) score += 40;
-            if (lo.find("321") != std::string::npos) score += 35;
-            if (lo.find("124") != std::string::npos) score += 30;
-            if (lo.find("mcir") != std::string::npos) score += 32;
-            if (lo.find("msa") != std::string::npos) score += 28;
-            if (lo.find("corrected") != std::string::npos) score += 15;
-            if (lo.find("projected") != std::string::npos) score += 12;
-            if (lo.find("raw") != std::string::npos) score -= 5;
+
+            if (lo.find("221") != std::string::npos)
+            {
+                score = 200 + (corrected ? 40 : 0) + (has_map ? 15 : 0) - (filled ? 5 : 0);
+                is_primary_out = corrected && !filled;
+                pretty_name_out = std::string("RGB 221 False Color") + (corrected ? " (Corrected)" : "") + (has_map ? " + Map" : "") + (filled ? " [Filled]" : "");
+            }
+            else if (lo.find("124") != std::string::npos)
+            {
+                score = 190 + (corrected ? 40 : 0) + (has_map ? 15 : 0) - (filled ? 5 : 0);
+                is_primary_out = corrected && !filled;
+                pretty_name_out = std::string("RGB 124 False Color") + (corrected ? " (Corrected)" : "") + (has_map ? " + Map" : "") + (filled ? " [Filled]" : "");
+            }
+            else if (lo.find("mcir") != std::string::npos)
+            {
+                score = 180 + (corrected ? 40 : 0) + (has_map ? 20 : 0) - (filled ? 5 : 0);
+                is_primary_out = corrected && !filled;
+                pretty_name_out = std::string("MCIR IR Composite") + (corrected ? " (Corrected)" : "") + (has_map ? " + Map" : "") + (filled ? " [Filled]" : "");
+            }
+            else if (lo.find("msa") != std::string::npos)
+            {
+                score = 170 + (corrected ? 40 : 0) + (has_map ? 20 : 0) - (filled ? 5 : 0);
+                is_primary_out = corrected && !filled;
+                pretty_name_out = std::string("MSA Composite") + (corrected ? " (Corrected)" : "") + (has_map ? " + Map" : "") + (filled ? " [Filled]" : "");
+            }
+            else if (lo.find("shortwave") != std::string::npos || lo.find("thermal") != std::string::npos)
+            {
+                score = 140 + (corrected ? 30 : 0) + (has_map ? 10 : 0) - (filled ? 5 : 0);
+                is_primary_out = corrected && !has_map && !filled;
+                pretty_name_out = std::string("Thermal / Shortwave IR") + (corrected ? " (Corrected)" : "") + (has_map ? " + Map" : "") + (filled ? " [Filled]" : "");
+            }
+            else if (lo.find("msu-mr-") != std::string::npos)
+            {
+                score = 110 - (filled ? 10 : 0);
+                is_primary_out = !filled;
+                pretty_name_out = fs::path(rel_path).stem().string() + (filled ? " [Filled]" : " (Channel)");
+            }
+            else
+            {
+                score = 50 + (corrected ? 20 : 0);
+                pretty_name_out = fs::path(rel_path).filename().string();
+            }
             return score;
         }
     }
@@ -223,12 +260,23 @@ namespace meteortrack
         try
         {
             selected_device_idx_ = index;
-            source_ = dsp::getSourceFromDescriptor(devices_[index]);
+            if (devices_[index].source_type == "file")
+            {
+                safe_file_source_ = std::make_shared<SafeFileSource>(devices_[index]);
+                source_ = safe_file_source_;
+            }
+            else
+            {
+                safe_file_source_.reset();
+                source_ = dsp::getSourceFromDescriptor(devices_[index]);
+            }
             if (!source_)
             {
                 appendLog("Failed to instantiate source: " + devices_[index].name);
                 return false;
             }
+            eof_auto_stopped_ = false;
+            eof_detected_time_ = 0.0;
             source_->open();
             uint64_t hw_freq = static_cast<uint64_t>(std::max(100000.0,
                 cfg.nominal_freq_hz - (cfg.use_dc_offset && cfg.doppler_mode == DopplerMode::BasebandNCO ? cfg.dc_offset_hz : 0.0)));
@@ -565,6 +613,7 @@ namespace meteortrack
         params["satellite_number"] = cfg.satellite_number_override;
         params["rs_usecheck"] = cfg.rs_usecheck;
         params["fill_missing"] = cfg.fill_missing;
+        params["finish_processing"] = true;
         params["dc_block"] = false;
         params["iq_swap"] = false;
         return params;
@@ -624,6 +673,13 @@ namespace meteortrack
                 pipeline_in = doppler_shifter_->output_stream;
             }
 
+            if (safe_file_source_ && safe_file_source_->isEofReached())
+            {
+                safe_file_source_->requestRestart();
+            }
+            eof_auto_stopped_ = false;
+            eof_detected_time_ = 0.0;
+
             live_pipeline_->start(pipeline_in, thread_pool_, false);
             splitter_->set_enabled("meteor", true);
 
@@ -666,15 +722,9 @@ namespace meteortrack
             if (splitter_)
                 splitter_->set_enabled("meteor", false);
 
-            // Stop FreqShiftBlock first so its output stream cleanly signals EOF to LivePipeline
-            {
-                std::lock_guard<std::mutex> dlk(doppler_mtx_);
-                if (doppler_shifter_)
-                {
-                    try { doppler_shifter_->stop(); } catch (...) {}
-                }
-            }
-
+            // CRITICAL: Stop LivePipeline FIRST so PSKDemodModule sets input_active=false and joins
+            // cleanly BEFORE doppler_shifter_ tears down its output_stream (prevents use-after-free
+            // crash at PSKDemodModule::process + 0x4F0BA5!).
             if (live_pipeline_)
             {
                 try
@@ -693,7 +743,11 @@ namespace meteortrack
 
             {
                 std::lock_guard<std::mutex> dlk(doppler_mtx_);
-                doppler_shifter_.reset();
+                if (doppler_shifter_)
+                {
+                    try { doppler_shifter_->stop(); } catch (...) {}
+                    doppler_shifter_.reset();
+                }
             }
 
             finished_pipeline = active_pipeline_;
@@ -840,6 +894,33 @@ namespace meteortrack
             spec_wf_->setColormap(cfg.colormap_index);
             uint64_t sr = source_running_ ? getCurrentSamplerate() : cfg.samplerate;
             spec_wf_->setCenterFrequency(static_cast<double>(current_hw_freq_hz_), static_cast<double>(sr));
+        }
+
+        // Auto-finalize live Meteor pipeline cleanly when SafeFileSource finishes playing (100% EOF)
+        if (safe_file_source_ && source_running_ && !safe_file_source_->isLoopPlayback())
+        {
+            if (safe_file_source_->isEofReached())
+            {
+                if (pipeline_running_ && !eof_auto_stopped_)
+                {
+                    double now = GpredictTracker::nowUnixSeconds();
+                    if (eof_detected_time_ <= 0.0)
+                    {
+                        eof_detected_time_ = now;
+                    }
+                    else if ((now - eof_detected_time_) >= 0.15)
+                    {
+                        eof_auto_stopped_ = true;
+                        appendLog("Baseband file reached end (100%) — finalizing CADU & generating Meteor PNG photos...");
+                        stopLivePipeline();
+                    }
+                }
+            }
+            else
+            {
+                eof_auto_stopped_ = false;
+                eof_detected_time_ = 0.0;
+            }
         }
 
         // Handle deferred product gallery refresh on UI thread (safe for OpenGL texture updates)
@@ -1059,7 +1140,7 @@ namespace meteortrack
                 p.full_path = entry.path().string();
                 p.name = entry.path().filename().string();
                 p.category = entry.path().parent_path().filename().string();
-                p.priority = scoreProductPriority(rel);
+                p.priority = scoreProductPriority(rel, p.is_primary, p.display_name);
                 found.push_back(std::move(p));
             }
         }
@@ -1073,6 +1154,16 @@ namespace meteortrack
             return a.name < b.name;
         });
 
+        // Ensure at least a few items are marked primary if none matched standard names
+        bool any_primary = false;
+        for (const auto &p : found)
+            if (p.is_primary) { any_primary = true; break; }
+        if (!any_primary)
+        {
+            for (size_t i = 0; i < std::min<size_t>(6, found.size()); ++i)
+                found[i].is_primary = true;
+        }
+
         {
             std::lock_guard<std::mutex> lock(products_mtx_);
             products_ = std::move(found);
@@ -1085,6 +1176,45 @@ namespace meteortrack
             selectProduct(0);
             appendLog("Loaded " + std::to_string(products_.size()) + " decoded Meteor image product(s)");
         }
+    }
+
+    bool MeteorReceiver::decodeCaduDirectory(const std::string &dir_path, const AppConfig &cfg)
+    {
+        if (dir_path.empty() || !fs::exists(dir_path) || finalizing_products_ || offline_running_)
+            return false;
+
+        std::string cadu_file;
+        std::string detected_pipe = cfg.selected_pipeline;
+        try
+        {
+            for (const auto &entry : fs::directory_iterator(dir_path))
+            {
+                if (entry.is_regular_file() && toLowerCopy(entry.path().extension().string()) == ".cadu" && entry.file_size() > 0)
+                {
+                    cadu_file = entry.path().string();
+                    std::string stem = entry.path().stem().string();
+                    if (satdump::getPipelineFromName(stem).has_value())
+                        detected_pipe = stem;
+                    break;
+                }
+            }
+        }
+        catch (...)
+        {
+            return false;
+        }
+
+        if (cadu_file.empty())
+            return false;
+
+        auto pipe_opt = satdump::getPipelineFromName(detected_pipe);
+        if (!pipe_opt.has_value())
+            return false;
+
+        appendLog("Found CADU without PNGs -> running SatDump MSU-MR decoder on " + fs::path(cadu_file).filename().string());
+        nlohmann::json params = buildPipelineParameters(cfg, cfg.samplerate);
+        runCaduToProductsAsync(pipe_opt.value(), cadu_file, dir_path, params);
+        return true;
     }
 
     bool MeteorReceiver::selectProduct(int index)
@@ -1107,6 +1237,8 @@ namespace meteortrack
             image::load_img(img, path);
             if (img.size() > 0)
             {
+                selected_img_w_ = static_cast<int>(img.width());
+                selected_img_h_ = static_cast<int>(img.height());
                 image_view_->update(img);
                 return true;
             }
